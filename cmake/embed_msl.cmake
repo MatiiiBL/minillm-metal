@@ -1,13 +1,14 @@
-# Writes OUT: every kernels/*.metal file as a byte array, plus a table naming
-# them. common.metal comes first (the others use its helpers), then the rest
-# in name order. Run as: cmake -DKERNEL_DIR=... -DOUT=... -P embed_msl.cmake
+# Writes OUT: kernels/params.h and every kernels/*.metal file as byte arrays,
+# plus a table naming them. params.h comes first (the parameter structs, shared
+# with the C++ side), then common.metal (helpers the others use), then the
+# rest in name order. Run as: cmake -DKERNEL_DIR=... -DOUT=... -P embed_msl.cmake
 #
 # Byte arrays rather than string literals: a raw string literal over 64 KiB
 # trips -Woverlength-strings under -Wpedantic.
 
 file(GLOB files "${KERNEL_DIR}/*.metal")
 list(SORT files)
-set(ordered "")
+set(ordered "${KERNEL_DIR}/params.h")
 foreach(f IN LISTS files)
   get_filename_component(name "${f}" NAME)
   if(name STREQUAL "common.metal")

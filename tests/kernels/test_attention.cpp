@@ -1,0 +1,142 @@
+// Causal GQA attention on the GPU against minillm's ref:: and torch:
+// prefill, decode, prefill chunks that start mid-cache, cache views longer
+// than needed, logits large enough to need the max subtraction, and the
+// batched form (several sequences, each with its own cache).
+
+#include <doctest/doctest.h>
+
+#include <cmath>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include "common/allclose.h"
+#include "common/oracle.h"
+#include "common/random.h"
+#include "common/tolerances.h"
+#include "minillm/ops.h"
+#include "support/gpu.h"
+
+namespace mt = minillm::test;
+namespace tol = minillm::test::tol;
+namespace gops = minillm::metal::ops;
+using minillm::Shape;
+using minillm::Tensor;
+using minillm::metal::GTensor;
+using minillm::metal::ops::Impl;
+using namespace minillm::metal::test;
+
+namespace {
+
+constexpr Impl kImpls[] = {Impl::kNaive};
+
+struct Case {
+  std::int64_t n_tokens, n_q_heads, n_kv_heads, head_dim, start_pos, n_kv;
+  float logit_gain;  ///< scales q, to push the logits up
+};
+
+std::string describe(const Case& c) {
+  return "n=" + std::to_string(c.n_tokens) + " hq=" + std::to_string(c.n_q_heads) +
+         " hk=" + std::to_string(c.n_kv_heads) + " hd=" + std::to_string(c.head_dim) +
+         " start=" + std::to_string(c.start_pos) + " n_kv=" + std::to_string(c.n_kv);
+}
+
+void check_random(const Case& c, Impl impl, std::uint64_t seed) {
+  Tensor q = mt::random_tensor(Shape{c.n_tokens, c.n_q_heads, c.head_dim}, seed);
+  for (std::int64_t i = 0; i < q.numel(); ++i) q.f32()[i] *= c.logit_gain;
+  const Tensor k = mt::random_tensor(Shape{c.n_kv, c.n_kv_heads, c.head_dim}, seed + 1);
+  const Tensor v = mt::random_tensor(Shape{c.n_kv, c.n_kv_heads, c.head_dim}, seed + 2);
+  const float scale = 1.0f / std::sqrt(static_cast<float>(c.head_dim));
+  Tensor expected = Tensor::empty(q.shape());
+  minillm::ref::attention(q, k, v, c.start_pos, scale, expected);
+
+  const GTensor gq = up(q), gk = up(k), gv = up(v);
+  const GTensor gout = zeros(q.shape());
+  run([&](auto& d, auto& b) { gops::attention(d, b, gq, gk, gv, c.start_pos, scale, gout, impl); });
+  mt::assert_allclose(gout.host(), expected, tol::kAttention,
+                      std::string("attention ") + label(impl) + " " + describe(c));
+}
+
+}  // namespace
+
+TEST_CASE("attention matches ref:: for prefill, decode and chunked prefill") {
+  const Case cases[] = {
+      {8, 9, 3, 64, 0, 8, 1.0f},       // SmolLM2 prefill
+      {1, 9, 3, 64, 16, 17, 1.0f},     // SmolLM2 decode
+      {1, 9, 3, 64, 299, 300, 1.0f},   // decode over a long context
+      {5, 9, 3, 64, 11, 40, 1.0f},     // chunk mid-cache, longer cache view
+      {33, 9, 3, 64, 0, 33, 1.0f},     // prefill not a multiple of any tile
+      {128, 9, 3, 64, 0, 128, 1.0f},   // longer prefill
+      {2, 4, 2, 8, 4, 6, 1.0f},        // toy GQA
+      {3, 4, 4, 16, 0, 3, 1.0f},       // MHA (group size 1)
+      {7, 8, 1, 32, 2, 9, 1.0f},       // MQA (one KV head)
+      {4, 9, 3, 64, 3, 7, 12.0f},      // logits near 100: needs the max shift
+      {1, 9, 3, 128, 50, 51, 1.0f},    // head_dim 128
+  };
+  for (const Impl impl : kImpls) {
+    std::uint64_t seed = 1;
+    for (const Case& c : cases) check_random(c, impl, seed += 3);
+  }
+}
+
+TEST_CASE("batched attention: each sequence reads only its own cache") {
+  const std::int64_t n_seqs = 3, n = 4, hq = 9, hk = 3, hd = 64, start = 5, max_seq = 16;
+  const float scale = 0.125f;
+  for (const Impl impl : kImpls) {
+    const Tensor q = mt::random_tensor(Shape{n_seqs * n, hq, hd}, 41);
+    const Tensor k = mt::random_tensor(Shape{n_seqs, max_seq, hk, hd}, 42);
+    const Tensor v = mt::random_tensor(Shape{n_seqs, max_seq, hk, hd}, 43);
+    const GTensor gq = up(q), gk = up(k), gv = up(v);
+    const GTensor gout = zeros(q.shape());
+    run([&](auto& d, auto& b) { gops::attention(d, b, gq, gk, gv, start, scale, gout, impl); });
+    for (std::int64_t s = 0; s < n_seqs; ++s) {
+      const Tensor qs = q.slice(0, s * n, n).copy_contiguous();
+      const Tensor ks = k.row(s);
+      const Tensor vs = v.row(s);
+      Tensor expected = Tensor::empty(qs.shape());
+      minillm::ref::attention(qs, ks, vs, start, scale, expected);
+      const Tensor got = gout.host().slice(0, s * n, n);
+      mt::assert_allclose(got, expected, tol::kAttention,
+                          std::string("batched attention ") + label(impl) + " sequence " +
+                              std::to_string(s));
+    }
+  }
+}
+
+TEST_CASE("attention matches torch on the golden data") {
+  for (const char* name : {"small", "model_prefill", "model_decode"}) {
+    const std::string base = std::string("ops/attention_") + name + "_";
+    MINILLM_SKIP_WITHOUT_ORACLE({base + "q.npy", base + "k.npy", base + "v.npy", base + "scale.npy",
+                                 base + "start_pos.npy", base + "out.npy"});
+    const Tensor q = mt::oracle_npy(base + "q.npy").to_tensor();
+    const Tensor k = mt::oracle_npy(base + "k.npy").to_tensor();
+    const Tensor v = mt::oracle_npy(base + "v.npy").to_tensor();
+    const float scale = mt::oracle_npy(base + "scale.npy").as_f32().at(0);
+    const std::int64_t start = mt::oracle_npy(base + "start_pos.npy").as_i64().at(0);
+    const Tensor expected = mt::oracle_npy(base + "out.npy").to_tensor();
+    for (const Impl impl : kImpls) {
+      const GTensor gq = up(q), gk = up(k), gv = up(v);
+      const GTensor gout = zeros(q.shape());
+      run([&](auto& d, auto& b) { gops::attention(d, b, gq, gk, gv, start, scale, gout, impl); });
+      mt::assert_allclose(gout.host(), expected, tol::kAttention,
+                          std::string("attention ") + label(impl) + " " + name + " vs torch");
+    }
+  }
+}
+
+TEST_CASE("attention validates its arguments") {
+  minillm::metal::Device& d = device();
+  minillm::metal::Batch b = d.batch();
+  for (const Impl impl : kImpls) {
+    const GTensor q = zeros(Shape{2, 4, 8});
+    const GTensor kv = zeros(Shape{6, 2, 8});
+    const GTensor out = zeros(Shape{2, 4, 8});
+    CHECK_THROWS_AS(gops::attention(d, b, q, kv, kv, 5, 1.0f, out, impl), std::invalid_argument);
+    CHECK_THROWS_AS(gops::attention(d, b, q, kv, kv, -1, 1.0f, out, impl), std::invalid_argument);
+    const GTensor kv3 = zeros(Shape{6, 3, 8});
+    CHECK_THROWS_AS(gops::attention(d, b, q, kv3, kv3, 0, 1.0f, out, impl), std::invalid_argument);
+    CHECK_THROWS_AS(gops::attention(d, b, q, kv, kv, 0, 1.0f, zeros(Shape{2, 4, 4}), impl),
+                    std::invalid_argument);
+  }
+  CHECK(b.dispatches() == 0);
+}

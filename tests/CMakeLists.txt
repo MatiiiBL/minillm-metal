@@ -36,3 +36,12 @@ endfunction()
 mm_add_test(device
   SOURCES metal/test_device.cpp
   LIBS mm_metal)
+
+# One executable per kernel family. minillm_ops brings minillm's ref:: (the
+# oracle) and minillm_loader its convert_to_f32 / quantize_q8_0, which define
+# what a BF16 or Q8_0 weight stands for.
+foreach(family matmul norm rope attention elementwise)
+  mm_add_test(${family}
+    SOURCES kernels/test_${family}.cpp
+    LIBS mm_metal minillm_ops minillm_loader)
+endforeach()
