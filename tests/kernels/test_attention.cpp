@@ -28,7 +28,7 @@ using namespace minillm::metal::test;
 
 namespace {
 
-constexpr Impl kImpls[] = {Impl::kNaive};
+constexpr Impl kImpls[] = {Impl::kNaive, Impl::kFast};
 
 struct Case {
   std::int64_t n_tokens, n_q_heads, n_kv_heads, head_dim, start_pos, n_kv;
@@ -77,6 +77,23 @@ TEST_CASE("attention matches ref:: for prefill, decode and chunked prefill") {
     std::uint64_t seed = 1;
     for (const Case& c : cases) check_random(c, impl, seed += 3);
   }
+}
+
+TEST_CASE("fast attention is correct at every split-K width") {
+  namespace gops = minillm::metal::ops;
+  const gops::Tuning saved = gops::tuning();
+  const Case cases[] = {{1, 9, 3, 64, 299, 300, 1.0f}, {1, 9, 3, 64, 0, 1, 1.0f},
+                        {6, 9, 3, 64, 40, 50, 4.0f},   {1, 8, 1, 32, 95, 96, 1.0f},
+                        {2, 9, 3, 128, 70, 72, 1.0f}};
+  for (const int nsg : {1, 2, 3, 8, 32}) {
+    gops::tuning().attention_simdgroups = nsg;
+    std::uint64_t seed = 70;
+    for (const Case& c : cases) {
+      INFO("attention_simdgroups " << nsg);
+      check_random(c, Impl::kFast, seed += 3);
+    }
+  }
+  gops::tuning() = saved;
 }
 
 TEST_CASE("batched attention: each sequence reads only its own cache") {

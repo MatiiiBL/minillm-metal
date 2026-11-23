@@ -27,7 +27,7 @@ using namespace minillm::metal::test;
 
 namespace {
 
-constexpr Impl kImpls[] = {Impl::kNaive};
+constexpr Impl kImpls[] = {Impl::kNaive, Impl::kFast};
 
 void check_random(std::int64_t n, std::int64_t hq, std::int64_t hk, std::int64_t hd,
                   std::vector<std::int64_t> positions, float theta, Impl impl, std::uint64_t seed,

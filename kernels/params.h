@@ -43,6 +43,16 @@ struct RopeParams {
   uint32_t head_dim;
 };
 
+/// The fast RoPE kernel rotates q [n_tokens, n_q_heads, head_dim] and k
+/// [n_tokens, n_k_heads, head_dim] in one dispatch; n_k_heads = 0 rotates q
+/// alone.
+struct RopeFastParams {
+  uint32_t n_tokens;
+  uint32_t n_q_heads;
+  uint32_t n_k_heads;
+  uint32_t head_dim;
+};
+
 /// Causal GQA attention over n_seqs independent sequences, each with
 /// n_tokens query rows starting at absolute position start_pos.
 ///   q, out   [n_seqs * n_tokens, n_q_heads, head_dim], contiguous

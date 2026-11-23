@@ -24,8 +24,8 @@ using namespace minillm::metal::test;
 
 namespace {
 
-constexpr Impl kRmsnormImpls[] = {Impl::kNaive};
-constexpr Impl kSoftmaxImpls[] = {Impl::kNaive};
+constexpr Impl kRmsnormImpls[] = {Impl::kNaive, Impl::kFast};
+constexpr Impl kSoftmaxImpls[] = {Impl::kNaive, Impl::kFast};
 
 std::string shape_str(std::int64_t m, std::int64_t k) {
   return "[" + std::to_string(m) + ", " + std::to_string(k) + "]";

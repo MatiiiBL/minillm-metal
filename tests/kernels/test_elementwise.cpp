@@ -28,7 +28,7 @@ using namespace minillm::metal::test;
 
 namespace {
 
-constexpr Impl kImpls[] = {Impl::kNaive};
+constexpr Impl kImpls[] = {Impl::kNaive, Impl::kFast};
 
 /// Bit-for-bit equality, for ops that are a copy or a conversion.
 void check_identical(const Tensor& actual, const Tensor& expected, const std::string& what) {

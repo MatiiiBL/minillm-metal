@@ -6,6 +6,7 @@
 
 #include "metal/ops.h"
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
@@ -79,13 +80,113 @@ std::string kernel_name(const char* base, Impl impl, const char* suffix = nullpt
 void bind(Batch& b, std::uint32_t index, const GTensor& t) { b.set_buffer(index, t.buffer, t.offset); }
 void bind(Batch& b, std::uint32_t index, const GInts& t) { b.set_buffer(index, t.buffer, t.offset); }
 
-[[noreturn]] void no_fast(const char* op) {
-  throw std::logic_error(std::string("metal::ops::") + op + ": no fast kernel yet");
+std::uint64_t ceil_div(std::uint64_t a, std::uint64_t b) { return (a + b - 1) / b; }
+
+/// The shared checks of matmul, matmul_add and matmul_swiglu.
+MatmulParams check_matmul(const char* op, const GTensor& x, const GTensor& w, const GTensor& out) {
+  require_f32(op, "x", x);
+  require_rank(op, "x", x, 2);
+  require_weight(op, "w", w);
+  require_f32(op, "out", out);
+  require_rank(op, "out", out, 2);
+  if (x.dim(1) != w.dim(1)) fail(op, "x " + x.to_string() + " and w " + w.to_string() + ": k differs");
+  if (out.dim(0) != x.dim(0) || out.dim(1) != w.dim(0)) {
+    fail(op, "out " + out.to_string() + " must be [" + std::to_string(x.dim(0)) + ", " +
+                 std::to_string(w.dim(0)) + "]");
+  }
+  return MatmulParams{u32(op, x.dim(0), "m"), u32(op, w.dim(0), "n"), u32(op, x.dim(1), "k")};
+}
+
+void require_scratch(const char* op, const GTensor& scratch, const GTensor& out) {
+  require_f32(op, "scratch", scratch);
+  require_same_shape(op, "scratch", scratch, "out", out);
+}
+
+/// Which kernel family a fast matmul of this shape uses.
+enum class MatmulPath { kNaive, kMatvec, kMma };
+
+MatmulPath matmul_path(const MatmulParams& p) {
+  const int max_m = std::clamp(tuning().matvec_max_m, 1, 8);
+  if (p.k % 8 == 0 && p.m <= static_cast<std::uint32_t>(max_m)) return MatmulPath::kMatvec;
+  if (p.k % 32 == 0) return MatmulPath::kMma;
+  if (p.k % 8 == 0 && p.m <= 8) return MatmulPath::kMatvec;
+  return MatmulPath::kNaive;
+}
+
+void record_naive_matmul(Device& d, Batch& b, const GTensor& x, const GTensor& w,
+                         const GTensor& out, const MatmulParams& p) {
+  b.set_pipeline(d.kernel(std::string("matmul_naive_") + weight_suffix(w.dtype)));
+  bind(b, 0, x);
+  bind(b, 1, w);
+  bind(b, 2, out);
+  b.set_value(3, p);
+  b.dispatch_threads({p.n, p.m, 1}, {64, 1, 1});
+}
+
+/// kind: "fast" (plain), "add" (extra = res), "swiglu" (extra = up weight).
+void record_matvec(Device& d, Batch& b, const char* kind, const GTensor& x, const GTensor& w,
+                   const GTensor& out, const MatmulParams& p, const GTensor* extra) {
+  const std::uint32_t nm = p.m <= 1 ? 1 : p.m <= 2 ? 2 : p.m <= 4 ? 4 : 8;
+  const std::uint32_t nsg = tuning().matvec_simdgroups > 0
+                                ? static_cast<std::uint32_t>(tuning().matvec_simdgroups)
+                                : 2;
+  constexpr std::uint32_t kRowsPerSimdgroup = 4;  // kMatvecRows in matvec.metal
+  b.set_pipeline(d.kernel(std::string("matvec_") + kind + "_" + weight_suffix(w.dtype) + "_m" +
+                          std::to_string(nm)));
+  bind(b, 0, x);
+  bind(b, 1, w);
+  bind(b, 2, out);
+  b.set_value(3, p);
+  if (extra != nullptr) bind(b, 4, *extra);
+  b.dispatch_groups({ceil_div(p.n, kRowsPerSimdgroup * nsg), ceil_div(p.m, nm), 1}, {32 * nsg, 1, 1});
+}
+
+void record_mma(Device& d, Batch& b, const GTensor& x, const GTensor& w, const GTensor& out,
+                const MatmulParams& p, const GTensor* res) {
+  // Tiles: 1 = 32x32, 2 = 64x32, 3 = 64x64 (BM x BN). By default the largest
+  // tile that still gives the 10-core GPU enough threadgroups to fill it.
+  int tile = tuning().mma_tile;
+  if (tile < 1 || tile > 3) {
+    const auto groups = [&](std::uint64_t bm, std::uint64_t bn) { return ceil_div(p.m, bm) * ceil_div(p.n, bn); };
+    tile = groups(64, 64) >= 160 ? 3 : groups(64, 32) >= 160 ? 2 : 1;
+  }
+  const std::uint32_t bm = tile == 1 ? 32 : 64;
+  const std::uint32_t bn = tile == 3 ? 64 : 32;
+  const std::string name = std::string(res != nullptr ? "matmul_mma_add_" : "matmul_mma_") +
+                           weight_suffix(w.dtype) + "_" + std::to_string(bm) + "x" + std::to_string(bn);
+  b.set_pipeline(d.kernel(name));
+  bind(b, 0, x);
+  bind(b, 1, w);
+  bind(b, 2, out);
+  b.set_value(3, p);
+  if (res != nullptr) bind(b, 4, *res);
+  constexpr std::size_t kTileStride = 36;  // kTileStride in matmul.metal
+  b.set_threadgroup_memory(0, (bm + bn) * kTileStride * sizeof(float));
+  b.dispatch_groups({ceil_div(p.n, bn), ceil_div(p.m, bm), 1}, {128, 1, 1});
+}
+
+void record_elementwise(Device& d, Batch& b, const char* name, Impl impl, const GTensor& a,
+                        const GTensor& bb, const GTensor& out, std::uint32_t n) {
+  b.set_pipeline(d.kernel(kernel_name(name, impl)));
+  bind(b, 0, a);
+  bind(b, 1, bb);
+  bind(b, 2, out);
+  b.set_value(3, ElementwiseParams{n});
+  if (impl == Impl::kNaive) {
+    b.dispatch_threads({n, 1, 1}, {256, 1, 1});
+  } else {
+    b.dispatch_threads({ceil_div(n, 4), 1, 1}, {256, 1, 1});
+  }
 }
 
 }  // namespace
 
 const char* impl_name(Impl impl) { return impl == Impl::kNaive ? "naive" : "fast"; }
+
+Tuning& tuning() {
+  static Tuning t;
+  return t;
+}
 
 // ---------------------------------------------------------------------------
 
@@ -104,35 +205,73 @@ void embedding(Device& d, Batch& b, const GTensor& table, const GInts& ids, cons
   }
   EmbeddingParams p{u32(op, ids.n, "n_tokens"), u32(op, table.dim(1), "hidden"),
                     u32(op, table.dim(0), "vocab")};
-  if (impl != Impl::kNaive) no_fast(op);
-  b.set_pipeline(d.kernel(kernel_name(op, impl, weight_suffix(table.dtype))));
+  // The fast kernel moves float4s; it needs hidden % 4 == 0.
+  const Impl use = impl == Impl::kFast && p.hidden % 4 == 0 ? Impl::kFast : Impl::kNaive;
+  b.set_pipeline(d.kernel(kernel_name(op, use, weight_suffix(table.dtype))));
   bind(b, 0, table);
   bind(b, 1, ids);
   bind(b, 2, out);
   b.set_value(3, p);
-  b.dispatch_threads({p.hidden, p.n_tokens, 1}, {64, 1, 1});
+  if (use == Impl::kFast) {
+    b.dispatch_threads({p.hidden / 4, p.n_tokens, 1}, {64, 1, 1});
+  } else {
+    b.dispatch_threads({p.hidden, p.n_tokens, 1}, {64, 1, 1});
+  }
 }
 
 void matmul(Device& d, Batch& b, const GTensor& x, const GTensor& w, const GTensor& out, Impl impl) {
-  const char* op = "matmul";
-  require_f32(op, "x", x);
-  require_rank(op, "x", x, 2);
-  require_weight(op, "w", w);
-  require_f32(op, "out", out);
-  require_rank(op, "out", out, 2);
-  if (x.dim(1) != w.dim(1)) fail(op, "x " + x.to_string() + " and w " + w.to_string() + ": k differs");
-  if (out.dim(0) != x.dim(0) || out.dim(1) != w.dim(0)) {
-    fail(op, "out " + out.to_string() + " must be [" + std::to_string(x.dim(0)) + ", " +
-                 std::to_string(w.dim(0)) + "]");
+  const MatmulParams p = check_matmul("matmul", x, w, out);
+  if (p.m == 0 || p.n == 0) return;
+  const MatmulPath path = impl == Impl::kNaive ? MatmulPath::kNaive : matmul_path(p);
+  if (path == MatmulPath::kMatvec) {
+    record_matvec(d, b, "fast", x, w, out, p, nullptr);
+  } else if (path == MatmulPath::kMma) {
+    record_mma(d, b, x, w, out, p, nullptr);
+  } else {
+    record_naive_matmul(d, b, x, w, out, p);
   }
-  MatmulParams p{u32(op, x.dim(0), "m"), u32(op, w.dim(0), "n"), u32(op, x.dim(1), "k")};
-  if (impl != Impl::kNaive) no_fast(op);
-  b.set_pipeline(d.kernel(kernel_name(op, impl, weight_suffix(w.dtype))));
-  bind(b, 0, x);
-  bind(b, 1, w);
-  bind(b, 2, out);
-  b.set_value(3, p);
-  b.dispatch_threads({p.n, p.m, 1}, {64, 1, 1});
+}
+
+void matmul_add(Device& d, Batch& b, const GTensor& x, const GTensor& w, const GTensor& res,
+                const GTensor& out, const GTensor& scratch, Impl impl) {
+  const char* op = "matmul_add";
+  const MatmulParams p = check_matmul(op, x, w, out);
+  require_f32(op, "res", res);
+  require_same_shape(op, "res", res, "out", out);
+  require_scratch(op, scratch, out);
+  if (p.m == 0 || p.n == 0) return;
+  const MatmulPath path = impl == Impl::kNaive ? MatmulPath::kNaive : matmul_path(p);
+  if (path == MatmulPath::kMatvec) {
+    record_matvec(d, b, "add", x, w, out, p, &res);
+  } else if (path == MatmulPath::kMma) {
+    record_mma(d, b, x, w, out, p, &res);
+  } else {
+    record_naive_matmul(d, b, x, w, scratch, p);
+    record_elementwise(d, b, "add", impl, res, scratch, out, u32(op, out.numel(), "numel"));
+  }
+}
+
+void matmul_swiglu(Device& d, Batch& b, const GTensor& x, const GTensor& w_gate,
+                   const GTensor& w_up, const GTensor& out, const GTensor& scratch, Impl impl) {
+  const char* op = "matmul_swiglu";
+  const MatmulParams p = check_matmul(op, x, w_gate, out);
+  check_matmul(op, x, w_up, out);
+  if (w_up.dtype != w_gate.dtype) fail(op, "w_gate " + w_gate.to_string() + " and w_up " + w_up.to_string() + " differ in dtype");
+  require_scratch(op, scratch, out);
+  if (p.m == 0 || p.n == 0) return;
+  const MatmulPath path = impl == Impl::kNaive ? MatmulPath::kNaive : matmul_path(p);
+  if (path == MatmulPath::kMatvec) {
+    record_matvec(d, b, "swiglu", x, w_gate, out, p, &w_up);
+    return;
+  }
+  if (path == MatmulPath::kMma) {
+    record_mma(d, b, x, w_gate, out, p, nullptr);
+    record_mma(d, b, x, w_up, scratch, p, nullptr);
+  } else {
+    record_naive_matmul(d, b, x, w_gate, out, p);
+    record_naive_matmul(d, b, x, w_up, scratch, p);
+  }
+  record_elementwise(d, b, "silu_mul", impl, out, scratch, out, u32(op, out.numel(), "numel"));
 }
 
 void rmsnorm(Device& d, Batch& b, const GTensor& x, const GTensor& weight, float eps,
@@ -146,13 +285,25 @@ void rmsnorm(Device& d, Batch& b, const GTensor& x, const GTensor& weight, float
   require_same_shape(op, "x", x, "out", out);
   if (weight.dim(0) != x.dim(1)) fail(op, "weight " + weight.to_string() + " vs x " + x.to_string());
   RmsnormParams p{u32(op, x.dim(0), "m"), u32(op, x.dim(1), "k"), eps};
-  if (impl != Impl::kNaive) no_fast(op);
-  b.set_pipeline(d.kernel(kernel_name(op, impl)));
+  if (p.m == 0) return;
+  if (impl == Impl::kNaive) {
+    b.set_pipeline(d.kernel("rmsnorm_naive"));
+  } else {
+    b.set_pipeline(d.kernel(p.k % 4 == 0 ? "rmsnorm_fast_vec4" : "rmsnorm_fast"));
+  }
   bind(b, 0, x);
   bind(b, 1, weight);
   bind(b, 2, out);
   b.set_value(3, p);
-  b.dispatch_threads({p.m, 1, 1}, {64, 1, 1});
+  if (impl == Impl::kNaive) {
+    b.dispatch_threads({p.m, 1, 1}, {64, 1, 1});
+  } else {
+    // One threadgroup per row, one thread per float4 (or float), in whole
+    // SIMD-groups, at most 1024.
+    const std::uint64_t items = p.k % 4 == 0 ? p.k / 4 : p.k;
+    const std::uint64_t threads = std::clamp<std::uint64_t>(ceil_div(items, 32) * 32, 32, 1024);
+    b.dispatch_groups({p.m, 1, 1}, {threads, 1, 1});
+  }
 }
 
 namespace {
@@ -164,14 +315,9 @@ void elementwise3(const char* op, Device& d, Batch& b, const GTensor& a, const G
   require_f32(op, "out", out);
   require_same_shape(op, an, a, bn, bb);
   require_same_shape(op, an, a, "out", out);
-  ElementwiseParams p{u32(op, a.numel(), "numel")};
-  if (impl != Impl::kNaive) no_fast(op);
-  b.set_pipeline(d.kernel(kernel_name(op, impl)));
-  bind(b, 0, a);
-  bind(b, 1, bb);
-  bind(b, 2, out);
-  b.set_value(3, p);
-  b.dispatch_threads({p.n, 1, 1}, {256, 1, 1});
+  const std::uint32_t n = u32(op, a.numel(), "numel");
+  if (n == 0) return;
+  record_elementwise(d, b, op, impl, a, bb, out, n);
 }
 
 }  // namespace
@@ -192,11 +338,16 @@ void softmax(Device& d, Batch& b, const GTensor& x, Impl impl) {
   const std::int64_t rows = x.ndim() == 1 ? 1 : x.dim(0);
   const std::int64_t cols = x.ndim() == 1 ? x.dim(0) : x.dim(1);
   SoftmaxParams p{u32(op, rows, "rows"), u32(op, cols, "cols")};
-  if (impl != Impl::kNaive) no_fast(op);
+  if (p.m == 0 || p.n == 0) return;
   b.set_pipeline(d.kernel(kernel_name(op, impl)));
   bind(b, 0, x);
   b.set_value(1, p);
-  b.dispatch_threads({p.m, 1, 1}, {64, 1, 1});
+  if (impl == Impl::kNaive) {
+    b.dispatch_threads({p.m, 1, 1}, {64, 1, 1});
+  } else {
+    const std::uint64_t threads = std::clamp<std::uint64_t>(ceil_div(p.n, 32) * 32, 32, 1024);
+    b.dispatch_groups({p.m, 1, 1}, {threads, 1, 1});
+  }
 }
 
 void rope(Device& d, Batch& b, const GTensor& q, const GTensor* k, const GInts& positions,
@@ -218,6 +369,7 @@ void rope(Device& d, Batch& b, const GTensor& q, const GTensor* k, const GInts& 
     check(*k, "k");
     if (k->dim(2) != q.dim(2)) fail(op, "q " + q.to_string() + " and k " + k->to_string() + " head_dim differ");
   }
+  if (q.dim(0) == 0) return;
   // inv_freq exactly as minillm's reference (and transformers) computes it:
   // a float32 exponent, a float32 pow, a float32 reciprocal.
   const std::int64_t head_dim = q.dim(2);
@@ -226,12 +378,24 @@ void rope(Device& d, Batch& b, const GTensor& q, const GTensor* k, const GInts& 
     const float exponent = static_cast<float>(2 * i) / static_cast<float>(head_dim);
     inv_freq[static_cast<std::size_t>(i)] = 1.0f / std::pow(theta, exponent);
   }
-  if (impl != Impl::kNaive) no_fast(op);
+  if (impl == Impl::kFast) {
+    RopeFastParams p{u32(op, q.dim(0), "n_tokens"), u32(op, q.dim(1), "n_q_heads"),
+                     k != nullptr ? u32(op, k->dim(1), "n_k_heads") : 0u, u32(op, head_dim, "head_dim")};
+    b.set_pipeline(d.kernel("rope_fast"));
+    bind(b, 0, q);
+    bind(b, 1, k != nullptr ? *k : q);  // never read when n_k_heads is 0
+    bind(b, 2, positions);
+    b.set_bytes(3, inv_freq.data(), inv_freq.size() * sizeof(float));
+    b.set_value(4, p);
+    const std::uint64_t half = static_cast<std::uint64_t>(head_dim / 2);
+    b.dispatch_threads({half, p.n_q_heads + p.n_k_heads, p.n_tokens}, {std::min<std::uint64_t>(half, 64), 1, 1});
+    return;
+  }
   for (const GTensor* t : {&q, k}) {
-    if (t == nullptr || t->dim(0) == 0) continue;
+    if (t == nullptr) continue;
     RopeParams p{u32(op, t->dim(0), "n_tokens"), u32(op, t->dim(1), "n_heads"),
                  u32(op, t->dim(2), "head_dim")};
-    b.set_pipeline(d.kernel(kernel_name(op, impl)));
+    b.set_pipeline(d.kernel("rope_naive"));
     bind(b, 0, *t);
     bind(b, 1, positions);
     b.set_bytes(2, inv_freq.data(), inv_freq.size() * sizeof(float));
@@ -287,8 +451,33 @@ void attention(Device& d, Batch& b, const GTensor& q, const GTensor& k_cache,
                     u32(op, n_kv * n_kv_heads * head_dim, "kv_seq_stride"),
                     scale};
   if (q.dim(0) == 0) return;
-  if (impl != Impl::kNaive) no_fast(op);
-  b.set_pipeline(d.kernel(kernel_name(op, impl)));
+  const std::int64_t group = n_q_heads / n_kv_heads;
+  const bool fast_ok = (head_dim == 32 || head_dim == 64 || head_dim == 128) &&
+                       (group == 1 || group == 2 || group == 3 || group == 4 || group == 8);
+  if (impl == Impl::kFast && fast_ok) {
+    // Split-K SIMD-groups: enough to give the GPU ~256 SIMD-groups of work,
+    // no more than there are 32-key blocks, and within threadgroup memory.
+    const std::uint64_t rows = p.n_seqs * p.n_tokens;
+    const std::uint64_t groups = rows * p.n_kv_heads;
+    const std::uint64_t blocks = ceil_div(p.start_pos + p.n_tokens, 32);
+    const std::uint64_t shared_q = static_cast<std::uint64_t>(group * head_dim) * sizeof(float);
+    const std::uint64_t per_sg = static_cast<std::uint64_t>(group * (head_dim + 2)) * sizeof(float);
+    const std::uint64_t mem_cap = (d.max_threadgroup_memory_bytes() - shared_q) / per_sg;
+    std::uint64_t nsg = tuning().attention_simdgroups > 0
+                            ? static_cast<std::uint64_t>(tuning().attention_simdgroups)
+                            : ceil_div(256, groups);
+    nsg = std::clamp<std::uint64_t>(nsg, 1, std::min<std::uint64_t>({blocks, 32, mem_cap}));
+    b.set_pipeline(d.kernel("attention_fast_hd" + std::to_string(head_dim) + "_g" + std::to_string(group)));
+    bind(b, 0, q);
+    bind(b, 1, k_cache);
+    bind(b, 2, v_cache);
+    bind(b, 3, out);
+    b.set_value(4, p);
+    b.set_threadgroup_memory(0, shared_q + nsg * per_sg);
+    b.dispatch_groups({p.n_kv_heads, rows, 1}, {32 * nsg, 1, 1});
+    return;
+  }
+  b.set_pipeline(d.kernel("attention_naive"));
   bind(b, 0, q);
   bind(b, 1, k_cache);
   bind(b, 2, v_cache);

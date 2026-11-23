@@ -42,6 +42,20 @@ void embedding(Device& d, Batch& b, const GTensor& table, const GInts& ids, cons
 void matmul(Device& d, Batch& b, const GTensor& x, const GTensor& w, const GTensor& out,
             Impl impl = Impl::kFast);
 
+/// out = res + x · wᵀ: a matmul with the residual add fused into its
+/// epilogue (kFast). res and out [m, n]; res may alias out exactly. scratch
+/// [m, n] is used only by the unfused path (kNaive: matmul then add).
+void matmul_add(Device& d, Batch& b, const GTensor& x, const GTensor& w, const GTensor& res,
+                const GTensor& out, const GTensor& scratch, Impl impl = Impl::kFast);
+
+/// out = silu(x · w_gateᵀ) * (x · w_upᵀ): the SwiGLU MLP's first half. kFast
+/// with m <= Tuning::matvec_max_m runs it as one kernel (both weight rows
+/// streamed together, silu in the epilogue); otherwise it is two matmuls and
+/// silu_mul, with the up projection in scratch [m, n].
+void matmul_swiglu(Device& d, Batch& b, const GTensor& x, const GTensor& w_gate,
+                   const GTensor& w_up, const GTensor& out, const GTensor& scratch,
+                   Impl impl = Impl::kFast);
+
 /// Row-wise RMSNorm over [m, k]. out may alias x exactly.
 void rmsnorm(Device& d, Batch& b, const GTensor& x, const GTensor& weight, float eps,
              const GTensor& out, Impl impl = Impl::kFast);
@@ -70,6 +84,17 @@ void rope(Device& d, Batch& b, const GTensor& q, const GTensor* k, const GInts& 
 void attention(Device& d, Batch& b, const GTensor& q, const GTensor& k_cache,
                const GTensor& v_cache, std::int64_t start_pos, float scale, const GTensor& out,
                Impl impl = Impl::kFast);
+
+/// Launch choices of the fast kernels, exposed so benchmarks can sweep them
+/// and tests can check every choice. 0 means "the launcher decides". Not
+/// thread-safe; set it before recording.
+struct Tuning {
+  int matvec_max_m = 8;          ///< m <= this uses the matvec kernels (1..8)
+  int matvec_simdgroups = 0;     ///< SIMD-groups per matvec threadgroup (default 2)
+  int mma_tile = 0;              ///< 1: 32x32, 2: 64x32, 3: 64x64
+  int attention_simdgroups = 0;  ///< split-K SIMD-groups per attention threadgroup
+};
+Tuning& tuning();
 
 }  // namespace minillm::metal::ops
 
