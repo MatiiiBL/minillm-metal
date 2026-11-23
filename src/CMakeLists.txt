@@ -1,0 +1,22 @@
+# kernels/*.metal -> generated/msl_sources.cpp (defined here, next to its only
+# consumer, so the build rule is attached to mm_metal).
+file(GLOB MM_MSL_SOURCES CONFIGURE_DEPENDS "${PROJECT_SOURCE_DIR}/kernels/*.metal")
+add_custom_command(
+  OUTPUT "${MM_GENERATED_DIR}/msl_sources.cpp"
+  COMMAND "${CMAKE_COMMAND}"
+          -DKERNEL_DIR=${PROJECT_SOURCE_DIR}/kernels
+          -DOUT=${MM_GENERATED_DIR}/msl_sources.cpp
+          -P "${PROJECT_SOURCE_DIR}/cmake/embed_msl.cmake"
+  DEPENDS ${MM_MSL_SOURCES} "${PROJECT_SOURCE_DIR}/cmake/embed_msl.cmake"
+  COMMENT "Embedding kernels/*.metal"
+  VERBATIM)
+
+# mm_metal: the Metal runtime (device.mm), the embedded MSL, and build info.
+add_library(mm_metal STATIC
+  metal/device.mm
+  "${MM_GENERATED_DIR}/msl_sources.cpp"
+  "${MM_GENERATED_DIR}/build_info.cpp")
+add_dependencies(mm_metal mm_build_info_gen)
+target_include_directories(mm_metal PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(mm_metal PUBLIC "-framework Metal" "-framework Foundation")
+mm_target(mm_metal)

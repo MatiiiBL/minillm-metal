@@ -1,0 +1,25 @@
+# Build trees (one per preset)
+/build/
+compile_commands.json
+
+# Downloaded checkpoint (see README: Getting the model)
+/models/*
+!/models/.gitkeep
+
+# Raw benchmark output; the committed summaries live in results/
+/results/raw/
+
+# Python
+__pycache__/
+*.py[cod]
+/.venv/
+
+# Local tool config
+/.claude/
+
+# Editors / OS
+.vscode/
+.idea/
+.cache/
+.DS_Store
+*.swp

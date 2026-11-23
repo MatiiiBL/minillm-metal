@@ -1,0 +1,61 @@
+{
+  "version": 5,
+  "cmakeMinimumRequired": { "major": 3, "minor": 24, "patch": 0 },
+  "configurePresets": [
+    {
+      "name": "base",
+      "hidden": true,
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
+      }
+    },
+    {
+      "name": "asan",
+      "inherits": "base",
+      "displayName": "ASan + UBSan (develop here)",
+      "description": "-O2 -g with address and undefined sanitizers; UB aborts rather than warns.",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "MINILLM_SANITIZER": "address"
+      }
+    },
+    {
+      "name": "debug",
+      "inherits": "base",
+      "displayName": "Debug (no sanitizer)",
+      "description": "-O0 -g. Use this one in a debugger.",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "MINILLM_SANITIZER": "none"
+      }
+    },
+    {
+      "name": "release",
+      "inherits": "base",
+      "displayName": "Release (the only preset to quote timings from)",
+      "description": "-O3 -DNDEBUG, no sanitizer.",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "MINILLM_SANITIZER": "none"
+      }
+    }
+  ],
+  "buildPresets": [
+    { "name": "asan", "configurePreset": "asan" },
+    { "name": "debug", "configurePreset": "debug" },
+    { "name": "release", "configurePreset": "release" }
+  ],
+  "testPresets": [
+    {
+      "name": "test-base",
+      "hidden": true,
+      "output": { "outputOnFailure": true, "verbosity": "default" },
+      "execution": { "noTestsAction": "error", "stopOnFailure": false }
+    },
+    { "name": "asan", "inherits": "test-base", "configurePreset": "asan" },
+    { "name": "debug", "inherits": "test-base", "configurePreset": "debug" },
+    { "name": "release", "inherits": "test-base", "configurePreset": "release" }
+  ]
+}
