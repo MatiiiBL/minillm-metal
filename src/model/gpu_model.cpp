@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -21,20 +22,61 @@ namespace {
   throw std::invalid_argument("GpuModel: " + message);
 }
 
-/// Looks a tensor up and checks it the way minillm::Model's constructor
-/// does: present, contiguous, the shape the config implies, and F32 unless
-/// it is a projection or the embedding (which may also be BF16 or Q8_0).
-const Tensor& require(const Weights& w, const std::string& name, const Shape& shape, bool weight) {
-  const Tensor* t = w.find(name);
-  if (t == nullptr) fail("missing tensor '" + name + "', expected " + shape.to_string());
-  const bool dtype_ok = t->dtype() == DType::F32 ||
-                        (weight && (t->dtype() == DType::BF16 || t->dtype() == DType::Q8_0));
-  if (!dtype_ok || t->shape() != shape || !t->is_contiguous()) {
-    fail("tensor '" + name + "' is " + t->to_string() + ", expected " +
-         (weight ? "f32, bf16 or q8_0" : "f32") + shape.to_string());
+/// What a tensor may be stored as: norms are always F32, while the
+/// projections, the embedding and an untied LM head may also be BF16 or Q8_0.
+enum class Stored { kF32, kWeight };
+
+/// minillm::Model's TensorBinder (src/model/model.cpp, internal to minillm,
+/// so mirrored here with the same checks and messages): looks tensors up by
+/// name, checks each against the shape the config implies, and remembers
+/// which names it handed out so that leftovers can be refused afterwards.
+class TensorBinder {
+ public:
+  explicit TensorBinder(const Weights& weights) : weights_(weights) {}
+
+  /// The tensor `name`, which must exist with exactly `shape`, stored as
+  /// `stored` allows.
+  const Tensor& require(const std::string& name, const Shape& shape, Stored stored = Stored::kF32) {
+    const Tensor* t = weights_.find(name);
+    if (t == nullptr) fail("missing tensor '" + name + "': expected f32" + shape.to_string() + ", the checkpoint has none");
+    check(name, *t, shape, stored);
+    used_.insert(name);
+    return *t;
   }
-  return *t;
-}
+
+  /// Throws naming the first tensor that no require() call asked for.
+  void reject_unused() const {
+    if (weights_.size() == used_.size()) return;
+    for (const std::string& name : weights_.names()) {
+      if (used_.count(name) == 0) {
+        fail("unexpected tensor '" + name + "' (" + weights_.get(name).to_string() + "): " +
+             std::to_string(weights_.size() - used_.size()) +
+             " tensor(s) in the checkpoint are not part of the model this config describes");
+      }
+    }
+  }
+
+  void mark_used(const std::string& name) { used_.insert(name); }
+
+  /// A misshapen tensor of an allowed dtype is reported against the same
+  /// dtype; a disallowed dtype against every dtype the slot takes.
+  static void check(const std::string& name, const Tensor& t, const Shape& shape, Stored stored) {
+    const bool dtype_ok = t.dtype() == DType::F32 ||
+                          (stored == Stored::kWeight && (t.dtype() == DType::BF16 || t.dtype() == DType::Q8_0));
+    if (!dtype_ok || t.shape() != shape) {
+      const char* expected = dtype_ok                    ? dtype_name(t.dtype())
+                             : stored == Stored::kWeight ? "f32, bf16 or q8_0"
+                                                         : "f32";
+      fail("tensor '" + name + "' is " + dtype_name(t.dtype()) + t.shape().to_string() + ", expected " + expected +
+           shape.to_string());
+    }
+    if (!t.is_contiguous()) fail("tensor '" + name + "' is not contiguous: " + t.to_string());
+  }
+
+ private:
+  const Weights& weights_;
+  std::set<std::string> used_;
+};
 
 /// Rows of q, k and v stacked into one [q_dim + 2 kv_dim, hidden] weight, so
 /// the three projections are one matmul. Rows are whole Q8_0 blocks and
@@ -130,9 +172,12 @@ GpuModel::GpuModel(Device& device, ModelConfig cfg, const Weights& weights, std:
   const ModelConfig& c = m.cfg;
   const std::int64_t hidden = c.hidden_size, inter = c.intermediate_size;
 
-  // Check everything before uploading anything.
-  const Tensor& embed = require(weights, "model.embed_tokens.weight", Shape{c.vocab_size, hidden}, true);
-  const Tensor& final_norm = require(weights, "model.norm.weight", Shape{hidden}, false);
+  // Check everything before uploading anything, in minillm::Model's order
+  // and with its checks, so the two engines accept and refuse the same
+  // (config, checkpoint) pairs.
+  constexpr Stored kWeight = Stored::kWeight;
+  TensorBinder bind(weights);
+  const Tensor& embed = bind.require("model.embed_tokens.weight", Shape{c.vocab_size, hidden}, kWeight);
   struct HostLayer {
     const Tensor *in, *q, *k, *v, *o, *post, *g, *u, *d;
   };
@@ -140,19 +185,47 @@ GpuModel::GpuModel(Device& device, ModelConfig cfg, const Weights& weights, std:
   for (std::int64_t i = 0; i < c.num_hidden_layers; ++i) {
     const std::string p = "model.layers." + std::to_string(i) + ".";
     HostLayer& hl = host[static_cast<std::size_t>(i)];
-    hl.in = &require(weights, p + "input_layernorm.weight", Shape{hidden}, false);
-    hl.q = &require(weights, p + "self_attn.q_proj.weight", Shape{c.q_dim(), hidden}, true);
-    hl.k = &require(weights, p + "self_attn.k_proj.weight", Shape{c.kv_dim(), hidden}, true);
-    hl.v = &require(weights, p + "self_attn.v_proj.weight", Shape{c.kv_dim(), hidden}, true);
-    hl.o = &require(weights, p + "self_attn.o_proj.weight", Shape{hidden, c.q_dim()}, true);
-    hl.post = &require(weights, p + "post_attention_layernorm.weight", Shape{hidden}, false);
-    hl.g = &require(weights, p + "mlp.gate_proj.weight", Shape{inter, hidden}, true);
-    hl.u = &require(weights, p + "mlp.up_proj.weight", Shape{inter, hidden}, true);
-    hl.d = &require(weights, p + "mlp.down_proj.weight", Shape{hidden, inter}, true);
+    hl.in = &bind.require(p + "input_layernorm.weight", Shape{hidden});
+    hl.q = &bind.require(p + "self_attn.q_proj.weight", Shape{c.q_dim(), hidden}, kWeight);
+    hl.k = &bind.require(p + "self_attn.k_proj.weight", Shape{c.kv_dim(), hidden}, kWeight);
+    hl.v = &bind.require(p + "self_attn.v_proj.weight", Shape{c.kv_dim(), hidden}, kWeight);
+    hl.o = &bind.require(p + "self_attn.o_proj.weight", Shape{hidden, c.q_dim()}, kWeight);
+    hl.post = &bind.require(p + "post_attention_layernorm.weight", Shape{hidden});
+    hl.g = &bind.require(p + "mlp.gate_proj.weight", Shape{inter, hidden}, kWeight);
+    hl.u = &bind.require(p + "mlp.up_proj.weight", Shape{inter, hidden}, kWeight);
+    hl.d = &bind.require(p + "mlp.down_proj.weight", Shape{hidden, inter}, kWeight);
     if (hl.g->dtype() != hl.u->dtype()) fail("gate_proj and up_proj of layer " + std::to_string(i) + " differ in dtype");
   }
+  const Tensor& final_norm = bind.require("model.norm.weight", Shape{hidden});
+
+  // Tied embeddings: the LM head is embed_tokens' buffer. A tied checkpoint
+  // may still carry an lm_head.weight (some exporters write the shared
+  // matrix twice); as minillm::Model does, accept it only if it is bit for
+  // bit embed_tokens in the same dtype, because anything else means the
+  // config and the checkpoint disagree about the model, and using either
+  // one silently computes plausible but wrong logits.
   const Tensor* lm_head = nullptr;
-  if (!c.tie_word_embeddings) lm_head = &require(weights, "lm_head.weight", Shape{c.vocab_size, hidden}, true);
+  const std::string lm_head_name = "lm_head.weight";
+  if (!c.tie_word_embeddings) {
+    lm_head = &bind.require(lm_head_name, Shape{c.vocab_size, hidden}, kWeight);
+  } else if (const Tensor* extra = weights.find(lm_head_name)) {
+    TensorBinder::check(lm_head_name, *extra, embed.shape(), kWeight);
+    if (extra->dtype() != embed.dtype()) {
+      fail("tie_word_embeddings is true, but the checkpoint's lm_head.weight is " +
+           std::string(dtype_name(extra->dtype())) + " and model.embed_tokens.weight " + dtype_name(embed.dtype()));
+    }
+    if (extra->data() != embed.data() && std::memcmp(extra->data(), embed.data(), embed.nbytes()) != 0) {
+      fail("tie_word_embeddings is true, but the checkpoint's lm_head.weight differs from "
+           "model.embed_tokens.weight; the config and the checkpoint disagree");
+    }
+    bind.mark_used(lm_head_name);
+  }
+
+  // A tensor the model does not use is an error, not something to skip: the
+  // likeliest cause is a config that describes a different model than the
+  // checkpoint (minillm: "a 32-layer checkpoint read as 30 layers runs, and
+  // produces fluent garbage").
+  bind.reject_unused();
 
   auto upload = [&](const Tensor& t) {
     GTensor g = gpu_upload(device, t);

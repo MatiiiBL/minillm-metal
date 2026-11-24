@@ -328,6 +328,50 @@ TEST_CASE("prefill then one decode step agrees with a one-shot prefill") {
   }
 }
 
+TEST_CASE("the constructor refuses the checkpoints minillm::Model refuses") {
+  if (skip_without_checkpoint()) return;
+  // Both engines must accept and refuse the same (config, checkpoint)
+  // pairs; each case here makes minillm::Model throw std::runtime_error.
+  const auto both_refuse = [](const ModelConfig& cfg, const Weights& w, const std::string& what) {
+    INFO(what);
+    CHECK_THROWS_AS(Model(cfg, w, kMaxSeq), std::runtime_error);
+    CHECK_THROWS_AS(GpuModel(device(), cfg, w, kMaxSeq), std::runtime_error);
+  };
+  REQUIRE(config().tie_word_embeddings);  // SmolLM2-135M ties its LM head
+  const Weights& base = weights(DType::F32);
+  const Tensor& embed = base.get("model.embed_tokens.weight");
+
+  // A config with fewer layers than the checkpoint: 2 layers' tensors are
+  // left over (a 30-layer checkpoint read as 28 runs, and is garbage).
+  ModelConfig fewer = config();
+  fewer.num_hidden_layers -= 2;
+  both_refuse(fewer, base, "num_hidden_layers " + std::to_string(fewer.num_hidden_layers));
+
+  // A tensor nothing uses, such as a saved rotary inv_freq buffer.
+  Weights extra = base;
+  extra.insert("model.rotary_emb.inv_freq", Tensor::zeros(Shape{config().head_dim / 2}));
+  both_refuse(config(), extra, "an unused tensor");
+
+  // Tied, with a stray lm_head.weight one value away from embed_tokens.
+  Tensor differing = embed.copy_contiguous();
+  differing.f32()[12345] += 1.0f;
+  Weights tied_differs = base;
+  tied_differs.insert("lm_head.weight", differing);
+  both_refuse(config(), tied_differs, "a tied lm_head.weight that differs from embed_tokens");
+
+  // Tied, with a stray lm_head.weight of the same values in another dtype.
+  Weights tied_bf16 = base;
+  tied_bf16.insert("lm_head.weight", minillm::convert_to_bf16(embed));
+  both_refuse(config(), tied_bf16, "a tied lm_head.weight in another dtype");
+
+  // An exact copy, in the same dtype, is accepted by both (BF16 here, to
+  // upload half as much).
+  Weights tied_equal = weights(DType::BF16);
+  tied_equal.insert("lm_head.weight", tied_equal.get("model.embed_tokens.weight").copy_contiguous());
+  CHECK_NOTHROW(Model(config(), tied_equal, kMaxSeq));
+  CHECK_NOTHROW(GpuModel(device(), config(), tied_equal, kMaxSeq));
+}
+
 TEST_CASE("forward validates its arguments and reset() starts over") {
   if (skip_without_checkpoint()) return;
   GpuModel model = gpu_model(DType::BF16, Impl::kFast, 2);

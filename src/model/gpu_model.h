@@ -45,10 +45,14 @@ namespace minillm::metal {
 class GpuModel {
  public:
   /// Uploads `weights` as they are stored (F32, BF16 or Q8_0 projections and
-  /// embedding, F32 norms), checking every tensor's shape against `cfg` the
-  /// way minillm::Model does. The KV cache holds max_seq_len positions for
-  /// each of max_batch sequences. Throws std::runtime_error on a missing or
-  /// misshapen tensor, std::invalid_argument on a bad size.
+  /// embedding, F32 norms), checking the checkpoint against `cfg` the way
+  /// minillm::Model does, before uploading anything. The KV cache holds
+  /// max_seq_len positions for each of max_batch sequences. Throws
+  /// std::runtime_error, as minillm::Model does, on a missing or misshapen
+  /// tensor, on a tensor the config does not account for (e.g. a 30-layer
+  /// checkpoint read as 28 layers), and, with tie_word_embeddings, on an
+  /// lm_head.weight that is not bit for bit embed_tokens in the same dtype;
+  /// std::invalid_argument on a bad size.
   GpuModel(Device& device, ModelConfig cfg, const Weights& weights, std::int64_t max_seq_len,
            std::int64_t max_batch = 1, ops::Impl impl = ops::Impl::kFast);
   ~GpuModel();
