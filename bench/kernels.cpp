@@ -72,10 +72,26 @@ Options parse(int argc, char** argv) {
       o.samples = std::max(3, std::atoi(argv[++i]));
     } else if (a == "--no-cpu") {
       o.cpu = false;
+    } else if (a == "--mma-tile" && i + 1 < argc) {
+      gops::tuning().mma_tile = std::atoi(argv[++i]);
+    } else if (a == "--matvec-max-m" && i + 1 < argc) {
+      gops::tuning().matvec_max_m = std::atoi(argv[++i]);
+    } else if (a == "--matvec-simdgroups" && i + 1 < argc) {
+      gops::tuning().matvec_simdgroups = std::atoi(argv[++i]);
+    } else if (a == "--attention-simdgroups" && i + 1 < argc) {
+      gops::tuning().attention_simdgroups = std::atoi(argv[++i]);
+    } else if (a == "--attention-splits" && i + 1 < argc) {
+      gops::tuning().attention_splits = std::atoi(argv[++i]);
+    } else if (a == "--attention-vblock" && i + 1 < argc) {
+      gops::tuning().attention_vblock = std::atoi(argv[++i]);
     } else {
       std::fprintf(stderr,
                    "usage: mm_bench_kernels [--filter SUBSTRING] [--samples N] [--no-cpu]\n"
-                   "  --filter   only cases whose name contains SUBSTRING (e.g. decode.matmul)\n");
+                   "                        [--mma-tile 1|2|3] [--matvec-max-m N] [--matvec-simdgroups N]\n"
+                   "                        [--attention-simdgroups N] [--attention-splits N]\n"
+                   "                        [--attention-vblock 1|4|8]\n"
+                   "  --filter   only cases whose name contains SUBSTRING (e.g. decode.matmul)\n"
+                   "  the others override ops::Tuning (0 = the launcher's default), for sweeps\n");
       std::exit(argc > 1 && (a == "--help" || a == "-h") ? 0 : 1);
     }
   }
@@ -375,7 +391,9 @@ int main(int argc, char** argv) {
   for (const DType dtype : {DType::F32, DType::BF16, DType::Q8_0}) {
     for (const MatmulShape& s : kProjections) add_matmul(cases, dev, "decode", s, 1, dtype, opt);
     // Batched decode (m sequences, one token each) and prefill (m tokens).
-    for (const std::int64_t m : {2, 4, 8, 16, 32, 64}) add_matmul(cases, dev, "batch", kProjections[3], m, dtype, opt);
+    for (const std::int64_t m : {2, 4, 6, 8, 12, 16, 32, 64}) {
+      add_matmul(cases, dev, "batch", kProjections[3], m, dtype, opt);
+    }
     for (const std::int64_t m : {128, 512}) {
       for (const MatmulShape& s : kProjections) {
         if (std::string(s.name) != "lm_head") add_matmul(cases, dev, "prefill", s, m, dtype, opt);
@@ -387,15 +405,18 @@ int main(int argc, char** argv) {
   add_small_ops(cases, dev, "decode", 1, opt);
   add_small_ops(cases, dev, "prefill", 128, opt);
 
-  std::fprintf(stderr, "mm_bench_kernels: %zu cases; kernel library compiled in %.1f ms\n", cases.size(),
-               dev.kernel_library_compile_seconds() * 1e3);
+  std::fprintf(stderr, "mm_bench_kernels: %zu cases\n", cases.size());
   for (const Case& c : cases) {
     const bench::Stats s = c.cpu ? time_cpu(c, opt.samples) : time_gpu(dev, c, opt.samples);
     report(c, s);
   }
   std::fprintf(stderr, "mm_bench_kernels: thermal state at end: %s; CPU kernels ran with %d threads\n",
                bench::thermal_state().c_str(), minillm::num_threads());
-  std::printf("META {\"program\":\"mm_bench_kernels\",\"thermal_state_end\":\"%s\",\"cpu_threads\":%d}\n",
-              bench::thermal_state().c_str(), minillm::num_threads());
+  const gops::Tuning& t = gops::tuning();
+  std::printf("META {\"program\":\"mm_bench_kernels\",\"thermal_state_end\":\"%s\",\"cpu_threads\":%d,"
+              "\"tuning\":{\"mma_tile\":%d,\"matvec_max_m\":%d,\"matvec_simdgroups\":%d,"
+              "\"attention_simdgroups\":%d,\"attention_splits\":%d,\"attention_vblock\":%d}}\n",
+              bench::thermal_state().c_str(), minillm::num_threads(), t.mma_tile, t.matvec_max_m,
+              t.matvec_simdgroups, t.attention_simdgroups, t.attention_splits, t.attention_vblock);
   return 0;
 }

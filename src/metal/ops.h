@@ -89,11 +89,12 @@ void attention(Device& d, Batch& b, const GTensor& q, const GTensor& k_cache,
 /// and tests can check every choice. 0 means "the launcher decides". Not
 /// thread-safe; set it before recording.
 struct Tuning {
-  int matvec_max_m = 8;          ///< m <= this uses the matvec kernels (1..8)
+  int matvec_max_m = 4;          ///< m <= this uses the matvec kernels (1..8); measured crossover
   int matvec_simdgroups = 0;     ///< SIMD-groups per matvec threadgroup (default 2)
   int mma_tile = 0;              ///< 1: 32x32, 2: 64x32, 3: 64x64
   int attention_simdgroups = 0;  ///< split-K SIMD-groups per attention threadgroup
   int attention_splits = 0;      ///< split-K threadgroups per (row, KV head); 1 = none
+  int attention_vblock = 0;      ///< V rows loaded ahead per step: 1, 4 or 8
 };
 Tuning& tuning();
 

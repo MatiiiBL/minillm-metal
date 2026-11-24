@@ -36,6 +36,7 @@
 #include "minillm/model.h"
 #include "minillm/ops.h"
 #include "minillm/runtime.h"
+#include "metal/ops.h"
 #include "model/gpu_model.h"
 
 namespace {
@@ -71,10 +72,20 @@ Options parse(int argc, char** argv) {
       o.samples = std::max(3, std::atoi(argv[++i]));
     } else if (a == "--decode-steps" && i + 1 < argc) {
       o.decode_steps = std::max(4, std::atoi(argv[++i]));
+    } else if (a == "--mma-tile" && i + 1 < argc) {
+      minillm::metal::ops::tuning().mma_tile = std::atoi(argv[++i]);
+    } else if (a == "--matvec-max-m" && i + 1 < argc) {
+      minillm::metal::ops::tuning().matvec_max_m = std::atoi(argv[++i]);
+    } else if (a == "--matvec-simdgroups" && i + 1 < argc) {
+      minillm::metal::ops::tuning().matvec_simdgroups = std::atoi(argv[++i]);
+    } else if (a == "--attention-vblock" && i + 1 < argc) {
+      minillm::metal::ops::tuning().attention_vblock = std::atoi(argv[++i]);
     } else {
       std::fprintf(stderr,
                    "usage: mm_bench_model [--model DIR] [--filter SUBSTRING] [--samples N] "
-                   "[--decode-steps N]\n");
+                   "[--decode-steps N]\n"
+                   "       [--mma-tile N] [--matvec-max-m N] [--matvec-simdgroups N] [--attention-vblock N]\n"
+                   "  (the last four override ops::Tuning, for sweeps; 0 = default)\n");
       std::exit(a == "--help" || a == "-h" ? 0 : 1);
     }
   }

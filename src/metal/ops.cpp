@@ -144,11 +144,15 @@ void record_matvec(Device& d, Batch& b, const char* kind, const GTensor& x, cons
 void record_mma(Device& d, Batch& b, const GTensor& x, const GTensor& w, const GTensor& out,
                 const MatmulParams& p, const GTensor* res) {
   // Tiles: 1 = 32x32, 2 = 64x32, 3 = 64x64 (BM x BN). By default the largest
-  // tile that still gives the 10-core GPU enough threadgroups to fill it.
+  // tile that still gives the 10-core GPU enough threadgroups; the
+  // thresholds come from the tile sweep in docs/roofline.md (SmolLM2's
+  // projections at m = 16 to 512): 64x64 wins from ~72 threadgroups up,
+  // 64x32 from ~32, but a 64-row tile wastes most of itself below m = 64
+  // (and 64x64 below ~256), and below that the smaller tile wins.
   int tile = tuning().mma_tile;
   if (tile < 1 || tile > 3) {
     const auto groups = [&](std::uint64_t bm, std::uint64_t bn) { return ceil_div(p.m, bm) * ceil_div(p.n, bn); };
-    tile = groups(64, 64) >= 160 ? 3 : groups(64, 32) >= 160 ? 2 : 1;
+    tile = p.m >= 256 && groups(64, 64) >= 72 ? 3 : p.m >= 64 && groups(64, 32) >= 32 ? 2 : 1;
   }
   const std::uint32_t bm = tile == 1 ? 32 : 64;
   const std::uint32_t bn = tile == 3 ? 64 : 32;
@@ -483,7 +487,10 @@ void attention(Device& d, Batch& b, const GTensor& q, const GTensor& k_cache,
       partials = d.scratch(rows * p.n_kv_heads * splits * static_cast<std::uint64_t>(group * (head_dim + 2)) *
                            sizeof(float));
     }
-    b.set_pipeline(d.kernel("attention_fast" + suffix));
+    const int vb = tuning().attention_vblock == 1 || tuning().attention_vblock == 4 || tuning().attention_vblock == 8
+                       ? tuning().attention_vblock
+                       : 8;  // the sweep in docs/roofline.md: 8 wins or ties at every shape
+    b.set_pipeline(d.kernel("attention_fast" + suffix + "_vb" + std::to_string(vb)));
     bind(b, 0, q);
     bind(b, 1, k_cache);
     bind(b, 2, v_cache);

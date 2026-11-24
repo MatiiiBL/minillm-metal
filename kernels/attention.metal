@@ -27,7 +27,7 @@
 // Instantiated for head_dim 32, 64, 128 and G in {1, 2, 3, 4, 8}; anything
 // else uses the naive kernel.
 
-template <uint HD, uint G>
+template <uint HD, uint G, uint VB>
 kernel void attention_fast(device const float* q [[buffer(0)]],
                            device const float* k [[buffer(1)]],
                            device const float* v [[buffer(2)]],
@@ -77,6 +77,8 @@ kernel void attention_fast(device const float* q [[buffer(0)]],
     // Scores of this lane's key (an invalid lane reads key `base`, which is
     // always valid, and then ignores the result).
     device const float4* kj = (device const float4*)(kbase + ulong(valid ? j : base) * kv_row);
+    // (Not force-unrolled: unrolling the 16-step d4 loop measured 2x slower
+    // in prefill, from register pressure.)
     float sc[G];
     for (uint g = 0; g < G; ++g) sc[g] = 0.0f;
     for (uint d4 = 0; d4 < HD / 4; ++d4) {
@@ -93,14 +95,29 @@ kernel void attention_fast(device const float* q [[buffer(0)]],
       m[g] = m_new;
       sc[g] = pj;
     }
+    // V rows VB at a time: the VB loads are issued before the FMAs that need
+    // them, so their latencies overlap instead of adding up (a key past the
+    // block reads row `base`, which exists, and gets probability 0 from its
+    // lane). Deep batches help a decode step, which has few SIMD-groups to
+    // hide latency with; they cost registers, hence occupancy, in prefill.
     const uint n_block = min(32u, k_end - base);
-    for (uint jj = 0; jj < n_block; ++jj) {
-      device const float* vj = vbase + ulong(base + jj) * kv_row;
-      float vv[DPL];
-      for (uint d = 0; d < DPL; ++d) vv[d] = vj[lane + 32 * d];
-      for (uint g = 0; g < G; ++g) {
-        const float pg = simd_shuffle(sc[g], ushort(jj));
-        for (uint d = 0; d < DPL; ++d) acc[g][d] = fma(pg, vv[d], acc[g][d]);
+    for (uint j0 = 0; j0 < n_block; j0 += VB) {
+      float vv[VB][DPL];
+#pragma clang loop unroll(full)
+      for (uint u = 0; u < VB; ++u) {
+        const uint jj = j0 + u < n_block ? j0 + u : 0;
+        device const float* vj = vbase + ulong(base + jj) * kv_row;
+#pragma clang loop unroll(full)
+        for (uint d = 0; d < DPL; ++d) vv[u][d] = vj[lane + 32 * d];
+      }
+#pragma clang loop unroll(full)
+      for (uint u = 0; u < VB; ++u) {
+#pragma clang loop unroll(full)
+        for (uint g = 0; g < G; ++g) {
+          const float pg = simd_shuffle(sc[g], ushort(j0 + u));
+#pragma clang loop unroll(full)
+          for (uint d = 0; d < DPL; ++d) acc[g][d] = fma(pg, vv[u][d], acc[g][d]);
+        }
       }
     }
   }
@@ -172,11 +189,16 @@ kernel void attention_combine(device const float* partials [[buffer(0)]],
   out[(ulong(row) * p.n_q_heads + h) * HD + d] = o / l_all;
 }
 
+#define MM_ATTN_VARIANT(HD, G, VB)                                                                  \
+  template [[host_name("attention_fast_hd" #HD "_g" #G "_vb" #VB)]] kernel void                       \
+  attention_fast<HD, G, VB>(device const float*, device const float*, device const float*,            \
+                            device float*, constant AttentionParams&, constant AttentionSplitParams&, \
+                            device float*, threadgroup float*, uint3, uint, uint3, uint, uint, uint);
+
 #define MM_ATTN_INSTANCE(HD, G)                                                                    \
-  template [[host_name("attention_fast_hd" #HD "_g" #G)]] kernel void attention_fast<HD, G>(        \
-      device const float*, device const float*, device const float*, device float*,                \
-      constant AttentionParams&, constant AttentionSplitParams&, device float*, threadgroup float*, \
-      uint3, uint, uint3, uint, uint, uint);                                                         \
+  MM_ATTN_VARIANT(HD, G, 1)                                                                        \
+  MM_ATTN_VARIANT(HD, G, 4)                                                                        \
+  MM_ATTN_VARIANT(HD, G, 8)                                                                        \
   template [[host_name("attention_combine_hd" #HD "_g" #G)]] kernel void attention_combine<HD, G>(  \
       device const float*, device float*, constant AttentionParams&, constant AttentionSplitParams&, \
       uint3);

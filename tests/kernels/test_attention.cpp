@@ -85,14 +85,17 @@ TEST_CASE("fast attention is correct at every split-K width, within and across t
   const Case cases[] = {{1, 9, 3, 64, 299, 300, 1.0f}, {1, 9, 3, 64, 0, 1, 1.0f},
                         {6, 9, 3, 64, 40, 50, 4.0f},   {1, 8, 1, 32, 95, 96, 1.0f},
                         {2, 9, 3, 128, 70, 72, 1.0f},  {40, 9, 3, 64, 0, 40, 1.0f}};
-  for (const int splits : {0, 1, 2, 5, 64}) {
-    for (const int nsg : {1, 2, 3, 8, 32}) {
-      gops::tuning().attention_simdgroups = nsg;
-      gops::tuning().attention_splits = splits;
-      std::uint64_t seed = 70;
-      for (const Case& c : cases) {
-        INFO("attention_simdgroups " << nsg << ", attention_splits " << splits);
-        check_random(c, Impl::kFast, seed += 3);
+  for (const int vb : {1, 4, 8}) {
+    for (const int splits : {0, 1, 2, 5, 64}) {
+      for (const int nsg : {1, 2, 3, 8, 32}) {
+        gops::tuning().attention_simdgroups = nsg;
+        gops::tuning().attention_splits = splits;
+        gops::tuning().attention_vblock = vb;
+        std::uint64_t seed = 70;
+        for (const Case& c : cases) {
+          INFO("attention_simdgroups " << nsg << ", attention_splits " << splits << ", attention_vblock " << vb);
+          check_random(c, Impl::kFast, seed += 3);
+        }
       }
     }
   }

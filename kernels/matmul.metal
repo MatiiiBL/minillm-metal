@@ -100,22 +100,32 @@ inline void matmul_mma_body(device const float* x, device const W* w, device flo
   const uint sm = sg / 2;  // this SIMD-group's quadrant
   const uint sn = sg % 2;
 
+  // Every loop over the fragment arrays is fully unrolled: an array of
+  // simdgroup matrices indexed by a runtime value lives in memory, not
+  // registers (measured: the 64x64 tile ran 4x slower without the pragmas).
   simdgroup_float8x8 acc[FM][FN];
+#pragma clang loop unroll(full)
   for (uint i = 0; i < FM; ++i)
+#pragma clang loop unroll(full)
     for (uint j = 0; j < FN; ++j) acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 
   for (uint kb = 0; kb < p.k; kb += kTileK) {
     stage_x<BM>(x, As, m0, kb, p, tid);
     stage_w<BN>(w, Bs, n0, kb, p, tid);
     threadgroup_barrier(mem_flags::mem_threadgroup);
+#pragma clang loop unroll(full)
     for (uint kk = 0; kk < kTileK; kk += 8) {
       simdgroup_float8x8 a[FM];
       simdgroup_float8x8 b[FN];
+#pragma clang loop unroll(full)
       for (uint i = 0; i < FM; ++i) simdgroup_load(a[i], As + (sm * (BM / 2) + i * 8) * kTileStride + kk, kTileStride);
       // b[p][j] = w[j][p]: load the weight tile transposed.
+#pragma clang loop unroll(full)
       for (uint j = 0; j < FN; ++j)
         simdgroup_load(b[j], Bs + (sn * (BN / 2) + j * 8) * kTileStride + kk, kTileStride, ulong2(0, 0), true);
+#pragma clang loop unroll(full)
       for (uint i = 0; i < FM; ++i)
+#pragma clang loop unroll(full)
         for (uint j = 0; j < FN; ++j) simdgroup_multiply_accumulate(acc[i][j], a[i], b[j], acc[i][j]);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -124,7 +134,9 @@ inline void matmul_mma_body(device const float* x, device const W* w, device flo
   // Stage the tile (BM * BN floats fit in the A and B tiles' memory), then
   // write it with bounds checks.
   threadgroup float* Cs = shmem;
+#pragma clang loop unroll(full)
   for (uint i = 0; i < FM; ++i)
+#pragma clang loop unroll(full)
     for (uint j = 0; j < FN; ++j)
       simdgroup_store(acc[i][j], Cs + (sm * (BM / 2) + i * 8) * BN + sn * (BN / 2) + j * 8, BN);
   threadgroup_barrier(mem_flags::mem_threadgroup);

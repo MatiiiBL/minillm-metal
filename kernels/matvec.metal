@@ -52,28 +52,39 @@ inline void load8(device const block_q8_0* w, uint row, uint c, uint k, thread f
 template <typename W, int NM>
 inline void matvec_core(device const float* x, device const W* w, constant MatmulParams& p,
                         uint row0, uint m0, uint lane, thread float (&acc)[NM][kMatvecRows]) {
+  // Loops over the register arrays are fully unrolled so the arrays stay in
+  // registers (see the note in matmul.metal).
+#pragma clang loop unroll(full)
   for (int i = 0; i < NM; ++i)
+#pragma clang loop unroll(full)
     for (uint r = 0; r < kMatvecRows; ++r) acc[i][r] = 0.0f;
   uint rows[kMatvecRows];
+#pragma clang loop unroll(full)
   for (uint r = 0; r < kMatvecRows; ++r) rows[r] = min(row0 + r, p.n - 1);
   uint xs[NM];
+#pragma clang loop unroll(full)
   for (int i = 0; i < NM; ++i) xs[i] = min(m0 + uint(i), p.m - 1);
 
   const uint n_chunks = p.k / 8;
   for (uint c = lane; c < n_chunks; c += 32) {
     float4 xl[NM], xh[NM];
+#pragma clang loop unroll(full)
     for (int i = 0; i < NM; ++i) {
       device const float4* xp = (device const float4*)(x + ulong(xs[i]) * p.k) + 2 * c;
       xl[i] = xp[0];
       xh[i] = xp[1];
     }
+#pragma clang loop unroll(full)
     for (uint r = 0; r < kMatvecRows; ++r) {
       float4 wl, wh;
       load8(w, rows[r], c, p.k, wl, wh);
+#pragma clang loop unroll(full)
       for (int i = 0; i < NM; ++i) acc[i][r] += dot(xl[i], wl) + dot(xh[i], wh);
     }
   }
+#pragma clang loop unroll(full)
   for (int i = 0; i < NM; ++i)
+#pragma clang loop unroll(full)
     for (uint r = 0; r < kMatvecRows; ++r) acc[i][r] = simd_sum(acc[i][r]);
 }
 
