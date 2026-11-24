@@ -60,8 +60,8 @@ endforeach()
 # its checks skips, and so the ctest run fails; say so at configure time.
 if(NOT EXISTS "${MINILLM_MODELS_DIR}/SmolLM2-135M/model.safetensors")
   message(WARNING "minillm-metal: no checkpoint at ${MINILLM_MODELS_DIR}/SmolLM2-135M: "
-                  "test_gpu_model will skip and ctest will fail. See README: Getting the "
-                  "model, or pass -DMINILLM_MODELS_DIR=<dir holding SmolLM2-135M/>.")
+                  "test_gpu_model will skip and ctest will fail. Pass "
+                  "-DMINILLM_MODELS_DIR=<dir holding SmolLM2-135M/>.")
 endif()
 mm_add_test(gpu_model
   SOURCES model/test_gpu_model.cpp
