@@ -13,8 +13,8 @@ results/), and writes:
 Each point is classified by the kernels its row says it dispatched (the
 "kernels" field, from the Batch's dispatch log), never by its shape. The roof
 of a point is min(measured DRAM read bandwidth x intensity, compute ceiling):
-the measured SIMD-group MMA ceiling if any of its kernels is the MMA matmul,
-the measured FMA ceiling otherwise. A row with no FLOPs (the embedding
+the measured SIMD-group MMA ceiling if any of its kernels uses the matrix
+units (its name contains "mma"), the measured FMA ceiling otherwise. A row with no FLOPs (the embedding
 gather) is judged by bandwidth alone. Intensity is algorithmic (FLOPs /
 minimum bytes: every input read once, every output written once), as
 mm_bench_kernels computes it.
@@ -114,9 +114,16 @@ def judge(row, bw, fma, mma):
     if row["flops"] <= 0:
         return fam, 0.0, bw, row["gbps"] / bw
     ai = row["flops"] / row["bytes"]
-    peak = mma if fam == "mma" else fma
+    peak = mma if uses_mma(row) else fma
     roof = min(bw * ai, peak)
     return fam, ai, roof, row["gflops"] / roof
+
+
+def uses_mma(row):
+    """Whether any kernel of the row runs on the SIMD-group matrix units
+    (matmul_mma*, and any other kernel named *mma*): its compute roof is the
+    measured MMA ceiling, every other kernel's the FMA ceiling."""
+    return any("mma" in k for k in row["kernels"])
 
 
 def provenance_warnings(metas):

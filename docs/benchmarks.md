@@ -178,7 +178,8 @@ Each fast row becomes a point at its algorithmic intensity (FLOPs / bytes)
 and achieved GFLOP/s, classified by its `kernels` (MMA if any is
 `matmul_mma*`, then `matvec_*`, `attention_*`, other). Its roof is
 min(measured DRAM read bandwidth × intensity, compute ceiling): the measured
-MMA ceiling for a row that dispatches an MMA kernel, the measured FMA
+MMA ceiling for a row that dispatches a kernel on the matrix units (one
+whose name contains `mma`, such as `matmul_mma_*`), the measured FMA
 ceiling for any other. Rows without FLOPs (embedding) are judged by
 bandwidth alone: share = GB/s / DRAM read bandwidth; they are in the table,
 not the plot.

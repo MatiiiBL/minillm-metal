@@ -130,6 +130,12 @@ class RooflineTest(unittest.TestCase):
         hot = row("prefill.down_proj.m512.f32", "fast", ["matmul_mma_add_f32_64x64"], flops / 3800e9 * 1e6, bytes_,
                   flops, m=512)
         self.assertNotEqual(self.run_roofline([hot]).returncode, 0)
+        # An attention kernel on the matrix units is judged against the MMA
+        # ceiling, but plotted as attention.
+        att = row("prefill.attention.ctx512.n512.f32", "fast", ["attention_mma_hd64_g3"], flops / 3700e9 * 1e6,
+                  bytes_, flops, m=512, op="attention")
+        self.assertEqual(self.run_roofline([att]).returncode, 0)
+        self.assertEqual(load_module().family(att), "attention")
 
     def test_a_short_rotation_is_refused(self):
         r = good_rows()[0]
