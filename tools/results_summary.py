@@ -99,6 +99,14 @@ def fmt(v, digits=1):
     return f"{v:,.{digits}f}"
 
 
+def run_range(r, digits=1):
+    """'lo-hi' of the run medians of a merged row, or '-' for a single run."""
+    v = [x for x in r.get("run_values", []) if x is not None]
+    if len(v) < 2:
+        return "-"
+    return f"{min(v):,.{digits}f}–{max(v):,.{digits}f}"
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--results", default="results")
@@ -123,28 +131,38 @@ def main():
              "`results/model.jsonl`; do not edit by hand.", ""]
 
     # ---- provenance --------------------------------------------------------
-    lines += ["## Provenance", "", "| run | machine | GPU | macOS | commit | minillm | thermal (start → end) |",
-              "| --- | --- | --- | --- | --- | --- | --- |"]
-    for name, metas in (("mm_ceilings", c_meta), ("mm_bench_model", m_meta)):
-        start = next((m for m in metas if "machine" in m), {})
-        end = metas[-1] if metas else {}
-        dirty = " (dirty)" if start.get("dirty") not in (False, "false") else ""
-        mdirty = " (dirty)" if start.get("minillm_dirty") not in (False, "false") else ""
-        lines.append(f"| {name} | {start.get('machine', '?')}, {start.get('cpu', '?')} | "
+    lines += ["## Provenance", "", "| benchmark | runs | machine | GPU | macOS | commit | minillm | thermal state, each run (start → end) |",
+              "| --- | ---: | --- | --- | --- | --- | --- | --- |"]
+    metas_by = [("mm_ceilings", c_meta), ("mm_bench_model", m_meta)]
+    k_meta_path = os.path.join(args.results, "kernels.jsonl")
+    if os.path.exists(k_meta_path):
+        metas_by.insert(1, ("mm_bench_kernels", read_jsonl(k_meta_path)[1]))
+    for name, metas in metas_by:
+        starts = [m for m in metas if "machine" in m]
+        ends = [m for m in metas if "thermal_state_end" in m]
+        start = starts[0] if starts else {}
+        dirty = " (dirty)" if any(m.get("dirty") not in (False, "false") for m in starts) else ""
+        mdirty = " (dirty)" if any(m.get("minillm_dirty") not in (False, "false") for m in starts) else ""
+        thermal = ", ".join(f"{a.get('thermal_state', '?')} → {b.get('thermal_state_end', '?')}"
+                            for a, b in zip(starts, ends))
+        lines.append(f"| {name} | {len(starts)} | {start.get('machine', '?')}, {start.get('cpu', '?')} | "
                      f"{start.get('gpu', '?')}, {start.get('gpu_cores', '?')} cores | {start.get('macos', '?')} | "
                      f"`{str(start.get('commit', '?'))[:10]}`{dirty} | `{str(start.get('minillm_commit', '?'))[:10]}`{mdirty} | "
-                     f"{start.get('thermal_state', '?')} → {end.get('thermal_state_end', '?')} |")
-    lines.append("")
+                     f"{thermal} |")
+    lines += ["", "Every value below is the median over the runs of each run's median (`tools/merge_runs.py`); "
+              "\"runs\" columns give the lowest and highest run median.", ""]
 
     # ---- ceilings ----------------------------------------------------------
-    lines += ["## Measured ceilings (`mm_ceilings`)", "", "| ceiling | median | min | max |", "| --- | ---: | ---: | ---: |"]
+    lines += ["## Measured ceilings (`mm_ceilings`)", "", "| ceiling | median | min | max | runs |",
+              "| --- | ---: | ---: | ---: | --- |"]
     order = ["ceiling.gpu.read_bw", "ceiling.gpu.copy_bw", "ceiling.gpu.write_bw", "ceiling.gpu.fma_f32",
              "ceiling.gpu.mma_f32", "gpu.dispatch_overhead", "gpu.commit_wait_latency"]
     order += sorted(k for k in ceil if k.startswith("ceiling.cpu."))
     for k in order:
         if k in ceil:
             r = ceil[k]
-            lines.append(f"| `{k}` ({r['unit']}) | {fmt(r['value'], 2)} | {fmt(r['min'], 2)} | {fmt(r['max'], 2)} |")
+            lines.append(f"| `{k}` ({r['unit']}) | {fmt(r['value'], 2)} | {fmt(r['min'], 2)} | {fmt(r['max'], 2)} | "
+                         f"{run_range(r, 2)} |")
     lines.append("")
 
     # ---- model -------------------------------------------------------------
@@ -163,13 +181,13 @@ def main():
                      key=lambda s: int(s.rsplit(".n", 1)[1]))
         if pre:
             lines += ["Prefill (one `forward()` over an n-token prompt; tok/s = n / wall time, median of samples):", "",
-                      "| n | CPU tok/s | GPU tok/s | GPU / CPU | GPU exec ms | GPU TFLOP/s | share of MMA roof |",
-                      "| ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
+                      "| n | CPU tok/s | GPU tok/s | GPU runs | GPU / CPU | GPU exec ms | GPU TFLOP/s | share of MMA roof |",
+                      "| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
             for name in pre:
                 c, g = pair(name)
                 n = int(name.rsplit(".n", 1)[1])
                 tf = model.prefill_flops(n) / (g["gpu_exec_ms"] * 1e-3) / 1e12
-                lines.append(f"| {n} | {fmt(c['value'])} | {fmt(g['value'])} | {g['value'] / c['value']:.2f}x | "
+                lines.append(f"| {n} | {fmt(c['value'])} | {fmt(g['value'])} | {run_range(g, 0)} | {g['value'] / c['value']:.2f}x | "
                              f"{g['gpu_exec_ms']:.2f} | {tf:.2f} | {100 * tf * 1e3 / mma:.0f}% |")
             lines.append("")
         dec = [r["name"] for r in m_rows if r["engine"] == "gpu" and r["name"].startswith(f"model.decode.{dtype}.")]
@@ -177,8 +195,8 @@ def main():
         if dec:
             lines += ["Decode (greedy steps after a prefill of `ctx` tokens; B sequences per step; tok/s counts every "
                       "sequence's token; the CPU at B > 1 is B `minillm::Model`s stepped round-robin):", "",
-                      "| ctx | B | CPU tok/s | GPU tok/s | GPU / CPU | GPU exec ms / step | GPU GB/s (algorithmic) | share of DRAM roof |",
-                      "| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
+                      "| ctx | B | CPU tok/s | GPU tok/s | GPU runs | GPU / CPU | GPU exec ms / step | GPU GB/s (algorithmic) | share of DRAM roof |",
+                      "| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
             for name in dec:
                 c, g = pair(name)
                 ctx = int(name.split(".ctx")[1].split(".")[0])
@@ -189,7 +207,7 @@ def main():
                 gbps = model.decode_bytes(dtype, b, keys) / step_s / 1e9
                 cpu = fmt(c["value"]) if c else "-"
                 ratio = f"{g['value'] / c['value']:.2f}x" if c else "-"
-                lines.append(f"| {ctx} | {b} | {cpu} | {fmt(g['value'])} | {ratio} | {g['gpu_exec_ms_per_step']:.3f} | "
+                lines.append(f"| {ctx} | {b} | {cpu} | {fmt(g['value'])} | {run_range(g, 0)} | {ratio} | {g['gpu_exec_ms_per_step']:.3f} | "
                              f"{gbps:.1f} | {100 * gbps / bw:.0f}% |")
             lines.append("")
     # ---- one pass, kernel by kernel ----------------------------------------

@@ -25,8 +25,9 @@ git_quiet -C "$tmp/minillm" commit -m init
 # The fake repo: the script, a CMake cache, a stub benchmark; committed.
 mkdir -p "$tmp/repo/tools" "$tmp/repo/build/release/bench" "$tmp/bin"
 cp "$script" "$tmp/repo/tools/run_benchmarks.sh"
+cp "$(dirname "$script")/merge_runs.py" "$tmp/repo/tools/merge_runs.py"
 printf 'MINILLM_DIR:PATH=%s\n' "$tmp/minillm" >"$tmp/repo/build/release/CMakeCache.txt"
-printf '#!/bin/sh\necho "META {}"\necho "BENCH {}"\necho "stub: WARNING: from the stub" >&2\n' \
+printf '#!/bin/sh\necho "META {\\"machine\\":\\"stub\\"}"\necho "BENCH {\\"name\\":\\"k\\",\\"value\\":1,\\"min\\":1,\\"max\\":1}"\necho "stub: WARNING: from the stub" >&2\n' \
   >"$tmp/repo/build/release/bench/mm_bench_kernels"
 chmod +x "$tmp/repo/build/release/bench/mm_bench_kernels"
 printf 'build/\nresults/\n' >"$tmp/repo/.gitignore"
@@ -53,6 +54,13 @@ run() {  # run <expected status> <label> [env...]
 
 run 0 "both trees clean: runs"
 grep -q "WARNING: from the stub" <<<"$LAST_OUT" || { echo "FAIL: a benchmark's WARNING is not repeated"; fails=$((fails + 1)); }
+latest="$(ls -d "$tmp/repo/results/raw/"* | tail -1)"
+[[ $(ls "$latest"/kernels.run*.out | wc -l) -eq 3 ]] || { echo "FAIL: not 3 runs by default"; fails=$((fails + 1)); }
+grep -q '"runs":3' "$tmp/repo/results/kernels.jsonl" || { echo "FAIL: results/kernels.jsonl is not the 3 runs merged"; fails=$((fails + 1)); }
+sleep 1  # a new UTC timestamp for the next raw directory
+run 0 "RUNS=1: runs once" RUNS=1
+latest="$(ls -d "$tmp/repo/results/raw/"* | tail -1)"
+[[ $(ls "$latest"/kernels.run*.out | wc -l) -eq 1 ]] || { echo "FAIL: RUNS=1 did not run once"; fails=$((fails + 1)); }
 
 echo "dirty" >"$tmp/minillm/untracked"
 run 1 "minillm has an untracked file: refuses"

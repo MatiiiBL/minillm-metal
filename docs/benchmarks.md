@@ -13,14 +13,31 @@ compiled from it.
 
 ```sh
 cmake --preset release && cmake --build --preset release
-tools/run_benchmarks.sh            # all three, into results/raw/<timestamp>/
+tools/run_benchmarks.sh            # all three, 3 runs each, into results/raw/<timestamp>/
 tools/roofline.py                  # plot + table from results/*.jsonl
+tools/results_summary.py           # results/summary.md: the model tables, ceilings, cross-checks
 ```
 
 `tools/run_benchmarks.sh` refuses to start unless both trees are clean (this
 repo, and `MINILLM_DIR` as the CMake cache names it); `ALLOW_DIRTY=1` makes
 it a scratch run, with a warning. It repeats on the terminal every `WARNING`
 a benchmark printed into its output file.
+
+**Three runs, merged.** Each benchmark runs `RUNS` times (default 3) as
+separate processes, interleaved (ceilings, kernels, model, ceilings, ...)
+with a 60 s cool-down before each. `tools/merge_runs.py` merges a
+benchmark's runs into `results/<bench>.jsonl`: for every row it keeps the
+whole row of the run whose median is the median of the run medians (so GB/s
+and GFLOP/s stay consistent with its time), widens `min` and `max` to every
+sample of every run, and records `runs` and `run_values` (each run's
+median). It refuses runs of different commits or dirty flags. The reason:
+in two full runs of the same kernel code (results/superseded/), the
+median fast-kernel row agreed to 1.2%, but 10% of rows moved by more than
+29% and a few small decode kernels by 1.5-4x (BF16 qkv at m = 1: 12.3 then
+18.9 µs), while the samples within each run agreed to a few percent. Re-run
+alone, that kernel took 12.1, 12.1, 12.2 and 14.8 µs: something fixed when a
+case starts (where its arena lands in memory, most likely) sets its speed
+for the whole case, so a single process run is not a reproducible number.
 
 Run nothing else on the machine meanwhile, GPU or CPU: two benchmarks
 running at once make each other's numbers meaningless (this was observed
@@ -191,7 +208,8 @@ CPU's measured read bandwidth, or a row rotated less than 192 MB (or names
 no kernels). Each of these means the accounting or the rotation is wrong,
 not that the kernel is good. It warns about dirty or unknown trees and
 throttled runs. `tools/test_roofline.py` tests these rules on synthetic
-results, and `tools/test_run_benchmarks.sh` the run script's provenance
+results, `tools/test_merge_runs.py` the merge rules, and
+`tools/test_run_benchmarks.sh` the run script's runs and provenance
 checks, with stub binaries; neither builds or times anything.
 
 ### `mm_bench_model` — the whole model, CPU against GPU
@@ -213,7 +231,7 @@ and GPU samples alternate so drift (heat) hits both. Median of 7.
 The untimed prefill pass is there because of that alternation: during each
 CPU sample (0.1-0.4 s) the GPU sits idle and clocks down, and a 10-70 ms
 GPU prefill timed straight after it runs partly at the idle clock. In the
-first full run (results/raw/20261124T025526Z, without the untimed pass) GPU
+first full run (results/superseded/20261124T025526Z, without the untimed pass) GPU
 prefill was 20-25% slower at n = 128-512 than in back-to-back GPU-only runs
 of the same binary, with spreads up to 1.6x and one-forward-pass sums of the
 kernel times at 0.70-0.90 of the measured pass. Decode needs no such pass:

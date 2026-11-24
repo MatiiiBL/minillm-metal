@@ -19,7 +19,7 @@ minillm's own tolerance policy: its `tests/common/` (the `.npy` reader,
 | Greedy generation | `test_gpu_model` | torch's 64 ids per oracle prompt | exact |
 | Greedy generation | `test_gpu_model` | minillm's CPU engine, 96 tokens, 9 prompts, 3 formats | exact |
 | Batching | `test_gpu_model` | the same sequences decoded one at a time | exact |
-| Benchmark tooling | `tools/test_roofline.py`, `tools/test_run_benchmarks.sh` | synthetic results and stub binaries (see docs/benchmarks.md) | exact |
+| Benchmark tooling | `tools/test_roofline.py`, `tools/test_merge_runs.py`, `tools/test_run_benchmarks.sh` | synthetic results and stub binaries (see docs/benchmarks.md) | exact |
 | Benchmark cases | `mm_bench_kernels --check` (any build; under asan with Metal validation) | every case's views in bounds; no data touched twice in a cycle | exact |
 
 Both implementations of every op (`Impl::kNaive`, `Impl::kFast`) run every

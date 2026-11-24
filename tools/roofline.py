@@ -32,6 +32,7 @@ Usage: tools/roofline.py [--ceilings results/ceilings.jsonl]
 """
 
 import argparse
+import math
 import json
 import os
 import sys
@@ -167,17 +168,29 @@ def plot(points, bw, fma, mma, theme, path, meta):
     ax.set_xlim(x_lo, x_hi)
     ax.set_ylim(y_lo, y_hi)
 
-    # Roofs: the bandwidth slope up to each compute ceiling.
-    for peak, name in ((mma, "SIMD-group MMA (fp32)"), (fma, "FMA (fp32)")):
+    import matplotlib.patheffects as pe
+
+    halo = [pe.withStroke(linewidth=3, foreground=t["surface"])]  # text stays legible over markers and lines
+    # Roofs: the bandwidth slope up to each compute ceiling. The two ceilings
+    # are within 3% of each other, so the MMA label sits above its line and
+    # the FMA label below its dashed one.
+    for peak, name, above in ((mma, "SIMD-group MMA (fp32)", True), (fma, "FMA (fp32)", False)):
         knee = peak / bw
         ax.plot([x_lo, knee], [bw * x_lo, peak], color=t["ink2"], lw=1.5, zorder=1)
         ax.plot([knee, x_hi], [peak, peak], color=t["ink2"], lw=1.5, zorder=1,
                 linestyle="-" if peak == mma else "--")
-        ax.annotate(f"{name}: {peak / 1000:.2f} TFLOP/s measured", (x_hi, peak), xytext=(-4, 4),
-                    textcoords="offset points", ha="right", va="bottom", color=t["ink2"], fontsize=8.5)
-    slope_x = x_lo * 3
-    ax.annotate(f"DRAM read: {bw:.0f} GB/s measured", (slope_x, bw * slope_x), xytext=(6, -2),
-                textcoords="offset points", rotation=0, ha="left", va="top", color=t["ink2"], fontsize=8.5)
+        ax.annotate(f"{name}: {peak / 1000:.2f} TFLOP/s measured", (x_hi, peak), xytext=(-4, 4 if above else -4),
+                    textcoords="offset points", ha="right", va="bottom" if above else "top", color=t["ink2"],
+                    fontsize=8.5, path_effects=halo, zorder=5)
+    # The DRAM label runs along the slope, above it, near its left end.
+    fig.canvas.draw()
+    slope_x = x_lo * 1.6
+    p0 = ax.transData.transform((slope_x, bw * slope_x))
+    p1 = ax.transData.transform((slope_x * 10, bw * slope_x * 10))
+    angle = math.degrees(math.atan2(p1[1] - p0[1], p1[0] - p0[0]))
+    ax.annotate(f"DRAM read: {bw:.1f} GB/s measured", (slope_x, bw * slope_x), xytext=(0, 5),
+                textcoords="offset points", rotation=angle, rotation_mode="anchor", ha="left", va="bottom",
+                color=t["ink2"], fontsize=8.5, path_effects=halo, zorder=5)
 
     for i, (key, label, marker) in enumerate(FAMILIES):
         pts = [p for p in points if p["family"] == key]
@@ -191,7 +204,7 @@ def plot(points, bw, fma, mma, theme, path, meta):
     for p in points:
         if p.get("label"):
             ax.annotate(p["label"], (p["ai"], p["gflops"]), xytext=(6, -3), textcoords="offset points",
-                        fontsize=7.5, color=t["ink"], zorder=4)
+                        fontsize=7.5, color=t["ink"], zorder=4, path_effects=halo)
 
     ax.set_xlabel("arithmetic intensity (FLOP / byte, algorithmic)", color=t["ink2"], fontsize=9.5)
     ax.set_ylabel("achieved GFLOP/s", color=t["ink2"], fontsize=9.5)
