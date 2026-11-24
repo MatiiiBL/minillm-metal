@@ -53,6 +53,19 @@ enough: macOS's media analysis daemon paused while the gate looked and
 resumed minutes into a run, and the CPU baseline lost 5-45% of its tok/s
 (`results/superseded/20261124T031842Z`).
 
+Quiet by the watcher's measure is not the same as quiet for the CPU
+baseline. minillm's engine splits each of about 240 ops per decode step
+into chunks for ten spinning threads and waits for the last chunk, so it is
+far more exposed to other load than a GPU command buffer is. Its
+compute-bound rows (Q8_0 decode and prefill above all) have lost up to 40%
+in a run the watcher passed, while the GPU's rows and the CPU's BF16
+decode moved by a few percent. A repeat of the model
+benchmark that passed the watcher in every run measured the CPU's Q8_0
+decode at 208-271 tok/s against 358 in the quoted run
+(results/superseded/20261124T050007Z). The quoted run is the pre-declared
+one, and the one with the faster CPU; docs/roofline.md says which ratios
+carry that uncertainty.
+
 Run nothing else on the machine meanwhile, GPU or CPU: two benchmarks
 running at once make each other's numbers meaningless (this was observed
 during development: medians 3-10x off their minimum). The machine is a

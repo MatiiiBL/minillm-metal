@@ -22,3 +22,16 @@ BENCH lines of one run (one process per benchmark).
   340), which would have inflated every GPU/CPU ratio. The run script now
   waits for a quiet machine before every run, watches every run, and repeats
   a contended one.
+- `20261124T050007Z/` — commit `ced6f62`, the quoted commit: the model
+  benchmark alone, three runs merged, repeated right after the quoted run
+  (`results/model.jsonl`, raw `20261124T035113Z`), whose run 3 had stayed
+  contended through all three attempts (a Python daemon). All three runs
+  of the repeat passed the watcher (at most 2 samples each). The GPU rows
+  agree with the quoted run (24 of 34 within 3%), and so does BF16 CPU
+  decode at batch 1 (within 0.4%). The CPU's compute-bound rows do not:
+  Q8_0 decode at context 128 measured 208-271 tok/s against 358-361 in the
+  quoted run's runs 1 and 2. Not quoted, because the quoted run is the
+  pre-declared one and has the faster CPU, so its GPU/CPU ratios are the
+  more conservative. Kept as the evidence for how far the CPU baseline
+  moves between runs that both look quiet (docs/roofline.md, "How stable
+  the CPU baseline is").
