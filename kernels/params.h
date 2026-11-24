@@ -70,6 +70,40 @@ struct AttentionParams {
   float scale;
 };
 
+/// The forward pass's QKV epilogue: qkv [rows, qkv_stride] holds each row's
+/// q | k | v projections (one fused matmul). Rotates q into q_out [rows,
+/// n_q_heads * head_dim], rotates k and copies v into the layer's caches
+/// [n_seqs][max_seq][n_kv_heads * head_dim] at position start_pos + t.
+/// rows = n_seqs * n_tokens, sequence-major.
+struct RopeStoreParams {
+  uint32_t n_seqs;
+  uint32_t n_tokens;
+  uint32_t n_q_heads;
+  uint32_t n_kv_heads;
+  uint32_t head_dim;
+  uint32_t start_pos;
+  uint32_t max_seq;
+  uint32_t qkv_stride;
+};
+
+/// out[r, :] = x[r * stride + offset, :], r in [0, rows): picks each
+/// sequence's last row out of a batch.
+struct GatherRowsParams {
+  uint32_t rows;
+  uint32_t width;
+  uint32_t stride;
+  uint32_t offset;
+};
+
+/// Flash-decoding split of the fast attention kernel: the keys of each
+/// (row, KV head) are cut into n_splits chunks of `chunk` positions, one
+/// threadgroup each (grid z). With n_splits > 1 each threadgroup writes its
+/// partial (max, sum, unnormalized output) and attention_combine merges them.
+struct AttentionSplitParams {
+  uint32_t n_splits;
+  uint32_t chunk;
+};
+
 /// out[t, :] = table[ids[t], :] for t in [0, n_tokens).
 struct EmbeddingParams {
   uint32_t n_tokens;

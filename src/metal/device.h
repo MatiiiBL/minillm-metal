@@ -124,6 +124,13 @@ class Device {
   /// A shared buffer holding a copy of `bytes` bytes at `data`.
   Buffer upload(const void* data, std::size_t bytes) const;
 
+  /// A shared scratch buffer of at least `bytes`, owned by the Device and
+  /// reused by every caller (it grows, never shrinks). For kernels' transient
+  /// partial results: dispatches in a serial Batch run in order, so two ops
+  /// in one batch can use it one after the other. Not for anything that must
+  /// survive past the next op that uses it.
+  Buffer scratch(std::size_t bytes);
+
   /// Compiles MSL source (MSL 3.2, safe math, precise functions). Throws
   /// Error carrying the compiler's diagnostics if it does not compile.
   Library compile(std::string_view source) const;

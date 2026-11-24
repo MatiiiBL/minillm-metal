@@ -93,6 +93,7 @@ struct Tuning {
   int matvec_simdgroups = 0;     ///< SIMD-groups per matvec threadgroup (default 2)
   int mma_tile = 0;              ///< 1: 32x32, 2: 64x32, 3: 64x64
   int attention_simdgroups = 0;  ///< split-K SIMD-groups per attention threadgroup
+  int attention_splits = 0;      ///< split-K threadgroups per (row, KV head); 1 = none
 };
 Tuning& tuning();
 

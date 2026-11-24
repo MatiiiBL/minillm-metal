@@ -121,6 +121,7 @@ struct Device::Impl {
   Library kernels;
   std::map<std::string, Pipeline, std::less<>> pipelines;
   double kernels_compile_seconds = 0.0;
+  Buffer scratch;
 };
 
 Device::Device() : impl_(std::make_unique<Impl>()) {
@@ -165,6 +166,12 @@ Buffer Device::upload(const void* data, std::size_t bytes) const {
   Buffer b = alloc(bytes);
   if (bytes > 0) std::memcpy(b.data(), data, bytes);
   return b;
+}
+
+Buffer Device::scratch(std::size_t bytes) {
+  std::lock_guard<std::mutex> lock(impl_->mutex);
+  if (impl_->scratch.size() < bytes) impl_->scratch = alloc(bytes);
+  return impl_->scratch;
 }
 
 Library Device::compile(std::string_view source) const {

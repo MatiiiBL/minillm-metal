@@ -16,8 +16,13 @@
 //     coalesced loads.
 //   * Split-K across SIMD-groups: NSG SIMD-groups take key blocks
 //     sg, sg + NSG, ... and combine their (m, l, acc) in threadgroup memory
-//     at the end. A decode step (one query row) is otherwise only
-//     n_kv_heads threadgroups of work.
+//     at the end.
+//   * Split-K across threadgroups (flash-decoding): a decode step has only
+//     n_kv_heads = 3 (row, KV head) pairs, i.e. 3 threadgroups, which can
+//     occupy at most 3 of the GPU's 10 cores. The keys are therefore also
+//     cut into n_splits chunks, one threadgroup each (grid z); each writes
+//     its partial (m, l, unnormalized output) and attention_combine merges
+//     them with the same rescaling.
 //
 // Instantiated for head_dim 32, 64, 128 and G in {1, 2, 3, 4, 8}; anything
 // else uses the naive kernel.
@@ -28,10 +33,12 @@ kernel void attention_fast(device const float* q [[buffer(0)]],
                            device const float* v [[buffer(2)]],
                            device float* out [[buffer(3)]],
                            constant AttentionParams& p [[buffer(4)]],
+                           constant AttentionSplitParams& sp [[buffer(5)]],
+                           device float* partials [[buffer(6)]],
                            threadgroup float* shmem [[threadgroup(0)]],
-                           uint2 tg [[threadgroup_position_in_grid]],
+                           uint3 tg [[threadgroup_position_in_grid]],
                            uint tid [[thread_index_in_threadgroup]],
-                           uint2 tg_size [[threads_per_threadgroup]],
+                           uint3 tg_size [[threads_per_threadgroup]],
                            uint sg [[simdgroup_index_in_threadgroup]],
                            uint n_sg [[simdgroups_per_threadgroup]],
                            uint lane [[thread_index_in_simdgroup]]) {
@@ -43,6 +50,9 @@ kernel void attention_fast(device const float* q [[buffer(0)]],
   const uint s = row / p.n_tokens;
   const uint t = row % p.n_tokens;
   const uint n_keys = p.start_pos + t + 1;
+  const uint split = tg.z;
+  const uint k_begin = split * sp.chunk;
+  const uint k_end = min(n_keys, k_begin + sp.chunk);
   const uint kv_row = p.n_kv_heads * HD;
   device const float* kbase = k + ulong(s) * p.kv_seq_stride + h_kv * HD;
   device const float* vbase = v + ulong(s) * p.kv_seq_stride + h_kv * HD;
@@ -61,9 +71,9 @@ kernel void attention_fast(device const float* q [[buffer(0)]],
     for (uint d = 0; d < DPL; ++d) acc[g][d] = 0.0f;
   }
 
-  for (uint base = sg * 32; base < n_keys; base += n_sg * 32) {
+  for (uint base = k_begin + sg * 32; base < k_end; base += n_sg * 32) {
     const uint j = base + lane;
-    const bool valid = j < n_keys;
+    const bool valid = j < k_end;
     // Scores of this lane's key (an invalid lane reads key `base`, which is
     // always valid, and then ignores the result).
     device const float4* kj = (device const float4*)(kbase + ulong(valid ? j : base) * kv_row);
@@ -83,7 +93,7 @@ kernel void attention_fast(device const float* q [[buffer(0)]],
       m[g] = m_new;
       sc[g] = pj;
     }
-    const uint n_block = min(32u, n_keys - base);
+    const uint n_block = min(32u, k_end - base);
     for (uint jj = 0; jj < n_block; ++jj) {
       device const float* vj = vbase + ulong(base + jj) * kv_row;
       float vv[DPL];
@@ -114,18 +124,62 @@ kernel void attention_fast(device const float* q [[buffer(0)]],
     float l_all = 0.0f, o = 0.0f;
     for (uint i = 0; i < n_sg; ++i) {
       threadgroup const float* pi = part + (i * G + g) * PART;
-      const float w = exp(pi[0] - m_all);
+      // m_all is -inf only for a split with no keys at all; avoid -inf - -inf.
+      const float w = m_all == -INFINITY ? 0.0f : exp(pi[0] - m_all);
       l_all += pi[1] * w;
       o += pi[2 + d] * w;
     }
-    out[(ulong(row) * p.n_q_heads + h_kv * G + g) * HD + d] = o / l_all;
+    if (sp.n_splits == 1) {
+      out[(ulong(row) * p.n_q_heads + h_kv * G + g) * HD + d] = o / l_all;
+    } else {
+      // A split that saw no key (a causal row shorter than this chunk's
+      // start) leaves m = -inf, l = 0, o = 0: weight zero in the combine.
+      device float* pp = partials + (((ulong(row) * p.n_kv_heads + h_kv) * sp.n_splits + split) * G + g) * PART;
+      if (d == 0) {
+        pp[0] = m_all;
+        pp[1] = l_all;
+      }
+      pp[2 + d] = o;
+    }
   }
 }
 
-#define MM_ATTN_INSTANCE(HD, G)                                                                  \
-  template [[host_name("attention_fast_hd" #HD "_g" #G)]] kernel void attention_fast<HD, G>(      \
-      device const float*, device const float*, device const float*, device float*,              \
-      constant AttentionParams&, threadgroup float*, uint2, uint, uint2, uint, uint, uint);
+/// Merges attention_fast's per-split partials: one thread per (row, query
+/// head, dim).
+template <uint HD, uint G>
+kernel void attention_combine(device const float* partials [[buffer(0)]],
+                              device float* out [[buffer(1)]],
+                              constant AttentionParams& p [[buffer(2)]],
+                              constant AttentionSplitParams& sp [[buffer(3)]],
+                              uint3 gid [[thread_position_in_grid]]) {
+  constexpr uint PART = HD + 2;
+  const uint d = gid.x;
+  const uint h = gid.y;
+  const uint row = gid.z;
+  if (d >= HD || h >= p.n_q_heads || row >= p.n_seqs * p.n_tokens) return;
+  const uint h_kv = h / G;
+  const uint g = h % G;
+  device const float* base = partials + ((ulong(row) * p.n_kv_heads + h_kv) * sp.n_splits * G + g) * PART;
+  float m_all = -INFINITY;
+  for (uint s = 0; s < sp.n_splits; ++s) m_all = max(m_all, base[s * G * PART]);
+  float l_all = 0.0f, o = 0.0f;
+  for (uint s = 0; s < sp.n_splits; ++s) {
+    device const float* ps = base + s * G * PART;
+    const float w = exp(ps[0] - m_all);
+    l_all += ps[1] * w;
+    o += ps[2 + d] * w;
+  }
+  out[(ulong(row) * p.n_q_heads + h) * HD + d] = o / l_all;
+}
+
+#define MM_ATTN_INSTANCE(HD, G)                                                                    \
+  template [[host_name("attention_fast_hd" #HD "_g" #G)]] kernel void attention_fast<HD, G>(        \
+      device const float*, device const float*, device const float*, device float*,                \
+      constant AttentionParams&, constant AttentionSplitParams&, device float*, threadgroup float*, \
+      uint3, uint, uint3, uint, uint, uint);                                                         \
+  template [[host_name("attention_combine_hd" #HD "_g" #G)]] kernel void attention_combine<HD, G>(  \
+      device const float*, device float*, constant AttentionParams&, constant AttentionSplitParams&, \
+      uint3);
 
 #define MM_ATTN_ALL_G(HD) \
   MM_ATTN_INSTANCE(HD, 1) \

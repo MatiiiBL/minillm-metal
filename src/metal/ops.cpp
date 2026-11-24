@@ -456,25 +456,56 @@ void attention(Device& d, Batch& b, const GTensor& q, const GTensor& k_cache,
                        (group == 1 || group == 2 || group == 3 || group == 4 || group == 8);
   if (impl == Impl::kFast && fast_ok) {
     // Split-K SIMD-groups: enough to give the GPU ~256 SIMD-groups of work,
-    // no more than there are 32-key blocks, and within threadgroup memory.
+    // no more than the chunk has 32-key blocks, and within threadgroup memory.
     const std::uint64_t rows = p.n_seqs * p.n_tokens;
     const std::uint64_t groups = rows * p.n_kv_heads;
-    const std::uint64_t blocks = ceil_div(p.start_pos + p.n_tokens, 32);
     const std::uint64_t shared_q = static_cast<std::uint64_t>(group * head_dim) * sizeof(float);
     const std::uint64_t per_sg = static_cast<std::uint64_t>(group * (head_dim + 2)) * sizeof(float);
     const std::uint64_t mem_cap = (d.max_threadgroup_memory_bytes() - shared_q) / per_sg;
     std::uint64_t nsg = tuning().attention_simdgroups > 0
                             ? static_cast<std::uint64_t>(tuning().attention_simdgroups)
                             : ceil_div(256, groups);
-    nsg = std::clamp<std::uint64_t>(nsg, 1, std::min<std::uint64_t>({blocks, 32, mem_cap}));
-    b.set_pipeline(d.kernel("attention_fast_hd" + std::to_string(head_dim) + "_g" + std::to_string(group)));
+    // Split-K across threadgroups (flash-decoding) when there are too few
+    // (row, KV head) pairs to occupy the GPU's cores: enough splits for ~40
+    // threadgroups, each with at least 64 keys.
+    std::uint64_t splits = tuning().attention_splits > 0 ? static_cast<std::uint64_t>(tuning().attention_splits)
+                                                         : ceil_div(40, groups);
+    splits = std::clamp<std::uint64_t>(splits, 1, std::max<std::uint64_t>(1, ceil_div(p.start_pos + p.n_tokens, 64)));
+    splits = std::min<std::uint64_t>(splits, 64);
+    const std::uint64_t max_keys = p.start_pos + p.n_tokens;
+    const std::uint64_t chunk = ceil_div(ceil_div(max_keys, splits), 32) * 32;  // whole key blocks
+    splits = ceil_div(max_keys, chunk);
+    nsg = std::clamp<std::uint64_t>(nsg, 1, std::min<std::uint64_t>({ceil_div(chunk, 32), 32, mem_cap}));
+    const AttentionSplitParams sp{static_cast<std::uint32_t>(splits), static_cast<std::uint32_t>(chunk)};
+    const std::string suffix = "_hd" + std::to_string(head_dim) + "_g" + std::to_string(group);
+    Buffer partials;
+    if (splits > 1) {
+      partials = d.scratch(rows * p.n_kv_heads * splits * static_cast<std::uint64_t>(group * (head_dim + 2)) *
+                           sizeof(float));
+    }
+    b.set_pipeline(d.kernel("attention_fast" + suffix));
     bind(b, 0, q);
     bind(b, 1, k_cache);
     bind(b, 2, v_cache);
     bind(b, 3, out);
     b.set_value(4, p);
+    b.set_value(5, sp);
+    if (splits > 1) {
+      b.set_buffer(6, partials);
+    } else {
+      bind(b, 6, out);  // not written when there is one split
+    }
     b.set_threadgroup_memory(0, shared_q + nsg * per_sg);
-    b.dispatch_groups({p.n_kv_heads, rows, 1}, {32 * nsg, 1, 1});
+    b.dispatch_groups({p.n_kv_heads, rows, splits}, {32 * nsg, 1, 1});
+    if (splits > 1) {
+      b.set_pipeline(d.kernel("attention_combine" + suffix));
+      b.set_buffer(0, partials);
+      bind(b, 1, out);
+      b.set_value(2, p);
+      b.set_value(3, sp);
+      b.dispatch_threads({static_cast<std::uint64_t>(head_dim), p.n_q_heads, rows},
+                         {static_cast<std::uint64_t>(head_dim), 1, 1});
+    }
     return;
   }
   b.set_pipeline(d.kernel("attention_naive"));
