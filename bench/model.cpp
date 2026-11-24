@@ -23,7 +23,13 @@
 //     a user of forward() would experience. GPU execution time alone is
 //     reported alongside.
 //   * CPU and GPU samples are interleaved (CPU, GPU, CPU, GPU, ...) so slow
-//     drift, such as this fanless machine heating up, hits both alike.
+//     drift within one measurement hits both alike. Heat is not that kind of
+//     drift: after a few minutes of sustained load this fanless machine
+//     slows minillm's CPU engine by up to 40% and the GPU by a few percent
+//     (docs/benchmarks.md). So tools/run_benchmarks.sh runs one weight format
+//     per process (--dtype), each from a cool, quiet machine, in an order
+//     that rotates between runs, and every BENCH line records the thermal
+//     state at the end of its samples.
 //     Median of --samples samples (default 7), with min and max. --no-cpu
 //     skips the CPU engine, for interleaved A/B runs of GPU variants.
 
@@ -62,6 +68,7 @@ using Clock = std::chrono::steady_clock;
 struct Options {
   std::filesystem::path model_dir = MM_MODELS_DIR "/SmolLM2-135M";
   std::string filter;
+  std::vector<DType> dtypes = {DType::BF16, DType::Q8_0, DType::F32};
   int samples = 7;
   int decode_steps = 32;
   bool cpu = true;
@@ -76,6 +83,24 @@ Options parse(int argc, char** argv) {
       o.model_dir = argv[++i];
     } else if (a == "--filter" && i + 1 < argc) {
       o.filter = argv[++i];
+    } else if (a == "--dtype" && i + 1 < argc) {
+      o.dtypes.clear();
+      std::string list = argv[++i];
+      for (std::size_t pos = 0; pos <= list.size();) {
+        const std::size_t end = std::min(list.find(',', pos), list.size());
+        const std::string d = list.substr(pos, end - pos);
+        if (d == "bf16") {
+          o.dtypes.push_back(DType::BF16);
+        } else if (d == "q8_0") {
+          o.dtypes.push_back(DType::Q8_0);
+        } else if (d == "f32") {
+          o.dtypes.push_back(DType::F32);
+        } else {
+          std::fprintf(stderr, "mm_bench_model: unknown --dtype '%s' (bf16, q8_0, f32)\n", d.c_str());
+          std::exit(1);
+        }
+        pos = end + 1;
+      }
     } else if (a == "--samples" && i + 1 < argc) {
       o.samples = std::max(3, std::atoi(argv[++i]));
     } else if (a == "--decode-steps" && i + 1 < argc) {
@@ -85,9 +110,12 @@ Options parse(int argc, char** argv) {
     } else {
       const bool help = a == "--help" || a == "-h";
       std::fprintf(help ? stdout : stderr,
-                   "usage: mm_bench_model [--model DIR] [--filter SUBSTRING] [--samples N] "
+                   "usage: mm_bench_model [--model DIR] [--dtype LIST] [--filter SUBSTRING[$]] [--samples N] "
                    "[--decode-steps N] [--no-cpu] [tuning overrides]\n"
-                   "  --no-cpu  GPU rows only (for interleaved A/B runs of GPU variants)\n"
+                   "  --dtype LIST  weight formats to run, in this order (default bf16,q8_0,f32)\n"
+                   "  --filter S    rows whose name contains S; a trailing $ anchors S at the end\n"
+                   "                (decode.bf16.ctx128.b1$ is that row alone, not ...b16 too)\n"
+                   "  --no-cpu      GPU rows only (for interleaved A/B runs of GPU variants)\n"
                    "tuning overrides (ops::Tuning; 0 = the launcher's default), for sweeps:\n%s",
                    bench::tuning_usage().c_str());
       std::exit(help ? 0 : 1);
@@ -184,7 +212,12 @@ double gpu_decode(GpuModel& g, const std::vector<std::vector<std::int32_t>>& pro
 }
 
 bool selected(const Options& o, const std::string& name) {
-  return o.filter.empty() || name.find(o.filter) != std::string::npos;
+  if (o.filter.empty()) return true;
+  if (o.filter.back() == '$') {
+    const std::string tail = o.filter.substr(0, o.filter.size() - 1);
+    return name.size() >= tail.size() && name.compare(name.size() - tail.size(), tail.size(), tail) == 0;
+  }
+  return name.find(o.filter) != std::string::npos;
 }
 
 void report(const std::string& name, const std::string& engine, const std::string& dtype, std::int64_t tokens,
@@ -219,7 +252,7 @@ int main(int argc, char** argv) {
   constexpr std::int64_t kMaxSeq = 1024;
   constexpr std::int64_t kMaxSeqBatch = 256;  // ctx 128 + the decode steps; keeps 32 CPU caches small
 
-  for (const DType dtype : {DType::BF16, DType::Q8_0, DType::F32}) {
+  for (const DType dtype : opt.dtypes) {
     const std::string dn = minillm::dtype_name(dtype);
     Weights w = f32;
     if (dtype == DType::BF16) minillm::convert_weights_bf16(w, cfg);
@@ -300,6 +333,9 @@ int main(int argc, char** argv) {
   char extra[128];
   std::snprintf(extra, sizeof(extra), ",\"cpu_threads\":%d,\"kernel_library_compile_ms\":%.1f",
                 minillm::num_threads(), dev.kernel_library_compile_seconds() * 1e3);
-  bench::print_end_meta("mm_bench_model", extra + (",\"tuning\":" + bench::tuning_json()));
+  std::string dtypes;
+  for (const DType d : opt.dtypes) dtypes += (dtypes.empty() ? "" : ",") + std::string(minillm::dtype_name(d));
+  bench::print_end_meta("mm_bench_model",
+                        extra + (",\"dtypes\":\"" + dtypes + "\",\"tuning\":" + bench::tuning_json()));
   return 0;
 }

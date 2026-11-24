@@ -109,8 +109,10 @@ inline Stats stats_of(std::vector<double> v) {
 }
 
 /// One measurement as a machine-readable line:
-///   BENCH {"name":...,"value":...,"unit":...,"samples":..,"min":..,"max":..<extra>}
+///   BENCH {"name":...,"value":...,"unit":...,"samples":..,"min":..,"max":..<extra>,"thermal_state":..}
 /// `extra` is appended verbatim inside the object: ",\"key\":value,...".
+/// thermal_state is the machine's when the line is printed, at the end of
+/// the measurement's samples.
 void emit(const std::string& name, double value, const std::string& unit, const Stats& s,
           const std::string& extra = "");
 

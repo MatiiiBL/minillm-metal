@@ -26,3 +26,8 @@ add_executable(mm_bench_model model.cpp)
 target_link_libraries(mm_bench_model PRIVATE mm_bench_util mm_model)
 target_compile_definitions(mm_bench_model PRIVATE MM_MODELS_DIR="${MINILLM_MODELS_DIR}")
 mm_target(mm_bench_model)
+
+# mm_thermal_state: prints the thermal state, for tools/quiet_gate.sh.
+add_executable(mm_thermal_state thermal_state.cpp)
+target_link_libraries(mm_thermal_state PRIVATE mm_bench_util)
+mm_target(mm_thermal_state)

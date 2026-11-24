@@ -43,7 +43,11 @@ Up to m = 4 the matvec kernels win everywhere. For m = 5..8 it depends on
 the weight's width: an MMA call is then one row of 32x32 tiles, n / 32
 threadgroups, and a narrow weight cannot fill the 10-core GPU with them.
 Measured at m = 8 with cold weights (`mm_bench_kernels --filter m8.`, BF16,
-median µs, 4 interleaved rounds, release, quiet machine):
+median µs, 4 interleaved rounds, release, quiet machine). These are the
+development A/B measurements at commit `c6b33b6`, which chose the cutoff;
+the kernels have not changed since, and the quoted matvec times at m = 8
+are in results/kernels.jsonl (`batch.*.m8.bf16`), which differ from these
+by up to 25% from run to run:
 
 | op (n x k) | MMA | matvec |
 | --- | ---: | ---: |
@@ -180,9 +184,12 @@ float2 / float4 accesses. Otherwise the SIMD-group kernel runs.
 `Tuning::attention_mma` overrides it (1 = never, 2 = wherever the kernel
 applies) for sweeps and tests.
 
-Measured on the M4, release build, interleaved runs on a GPU shared with
-other jobs; minimum over 7 rounds (11 for the n = 16 chunks and ctx 2048
-n = 24), µs:
+Development measurements at commit `09b0abb`, which chose the rule: the
+M4, release build, interleaved runs on a GPU shared with other jobs; minimum
+over 7 rounds (11 for the n = 16 chunks and ctx 2048 n = 24), µs. The
+kernels have not changed since; the quoted times (median over three runs,
+quiet machine) are in results/kernels.jsonl (`prefill.attention.*`,
+`chunk.attention.*`) and run higher than these minimums at some sizes:
 
 | prefill, n = ctx | 16 | 64 | 128 | 256 | 512 |
 | --- | --- | --- | --- | --- | --- |
@@ -200,13 +207,17 @@ n = 24), µs:
 In prefill the MMA kernel is 1.9-3.7x faster; at n = 512 it does the 0.30
 GFLOP in 154-187 µs (best and median run), 1.6-2.0 TFLOP/s, 44-54% of the
 measured MMA peak. In the forward pass (`mm_bench_model`, BF16, median of 8
-interleaved rounds) prefill GPU time drops from 84 to 70 ms at 512 tokens
-and from 42 to 35 ms at 256; below that the difference is within the noise.
+interleaved rounds, at `09b0abb`, before the benchmark timed each prefill
+after an untimed one) prefill GPU time dropped from 84 to 70 ms at 512
+tokens and from 42 to 35 ms at 256; below that the difference was within
+the noise. (The quoted run, timed warm, has 59 ms at 512 tokens:
+results/summary.md.)
 
 With few channels it loses because it has few threadgroups
 (`ceil(n * G / 32) * n_kv_heads * n_seqs`: 6 for a 16-token chunk of SmolLM2)
 and each walks all its keys block after block: its time is flat in n there
-(about 52 µs at ctx 512, 200 µs at ctx 2048, for any n up to 64), a
+(about 52 µs at ctx 512, 200 µs at ctx 2048, for n up to 32, and at n = 64
+by the fastest run; single runs at n = 64 scatter widely), a
 latency-bound chain, while the SIMD-group kernel splits the keys across
 threadgroups and SIMD-groups and costs in proportion to channels times keys.
 With few keys the chain is short and the MMA kernel's lower overhead wins

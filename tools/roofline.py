@@ -41,6 +41,8 @@ import sys
 ROOF_TOLERANCE = 0.03
 # mm_bench_kernels' cold rotation (kColdBytes in bench/kernels.cpp).
 MIN_ROTATION_BYTES = 192e6
+# Run medians further apart than this (max / min) mark a row as unstable in the table.
+UNSTABLE = 1.15
 
 # The validated reference palette (dataviz skill, references/palette.md):
 # three categorical slots validate all-pairs in both modes; the fourth group
@@ -276,7 +278,8 @@ def main():
         sys.exit(1)
 
     plotted = [p for p in points if p["ai"] > 0]
-    # Label the most and least efficient point of each family.
+    # Label the most and least efficient BF16 or F32 point of each family
+    # (Q8_0 rows, a third of the points, would crowd the labels).
     for key, _, _ in FAMILIES:
         fam = [p for p in plotted if p["family"] == key and p["row"]["dtype"] in ("bf16", "f32")]
         if fam:
@@ -289,20 +292,33 @@ def main():
         plot(plotted, bw, fma, mma, "dark", os.path.join(args.out_dir, "roofline-dark.png"), meta)
 
     lines = [
-        "| case | kernels | dtype | FLOP/byte | µs | GB/s | GFLOP/s | roof | share of roof |",
-        "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| case | kernels | dtype | FLOP/byte | µs | GB/s | GFLOP/s | roof | share of roof | runs: share of roof | runs max / min |",
+        "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for p in sorted(points, key=lambda q: (q["family"], q["row"]["case"])):
         r = p["row"]
         roof = f"{p['roof']:.1f} GB/s" if r["flops"] <= 0 else f"{p['roof']:.0f} GFLOP/s"
+        runs = [v for v in r.get("run_values", []) if v]
+        if len(runs) > 1:
+            # The share scales as 1 / time: the run with the lowest time has the highest share.
+            shares = sorted(100 * p["share"] * r["value"] / v for v in runs)
+            spread = max(runs) / min(runs)
+            run_share = f"{shares[0]:.0f}–{shares[-1]:.0f}%"
+            run_spread = f"{spread:.2f}" + (" ‡" if spread > UNSTABLE else "")
+        else:
+            run_share, run_spread = "-", "-"
         lines.append(f"| `{r['case']}` | {' + '.join(f'`{k}`' for k in r['kernels'])} | {r['dtype']} | "
                      f"{p['ai']:.2f} | {r['value']:.1f} | {r['gbps']:.1f} | {r['gflops']:.1f} | {roof} | "
-                     f"{100 * p['share']:.0f}% |")
+                     f"{100 * p['share']:.0f}% | {run_share} | {run_spread} |")
     os.makedirs(os.path.dirname(args.table) or ".", exist_ok=True)
     with open(args.table, "w") as f:
         f.write(f"Ceilings (measured): DRAM read {bw:.1f} GB/s, FMA {fma:.0f} GFLOP/s, "
-                f"SIMD-group MMA {mma:.0f} GFLOP/s. Roof: MMA ceiling for rows that dispatch "
-                "`matmul_mma*`, FMA ceiling otherwise; rows with no FLOPs against the bandwidth.\n\n")
+                f"SIMD-group MMA {mma:.0f} GFLOP/s. Roof: min(FLOP/byte × DRAM, peak), the peak being the MMA "
+                "ceiling for rows that dispatch any kernel named `*mma*` (`matmul_mma*`, `attention_mma*`) and the "
+                "FMA ceiling otherwise; rows with no FLOPs against the bandwidth. µs is the median over runs of each "
+                "run's median; the last two columns give each run's share and the spread of the run medians. ‡: the "
+                f"runs disagree by more than {UNSTABLE:.2f}x, so the row's share is not a property of the kernel "
+                "alone (docs/benchmarks.md: placement between processes).\n\n")
         f.write("\n".join(lines) + "\n")
     print(f"roofline.py: {len(points)} kernels ({len(plotted)} plotted); wrote {args.out_dir}/roofline.png, "
           f"roofline-dark.png, {args.table}")

@@ -201,9 +201,9 @@ std::string tuning_json() {
 void emit(const std::string& name, double value, const std::string& unit, const Stats& s,
           const std::string& extra) {
   std::printf("BENCH {\"name\":\"%s\",\"value\":%.6g,\"unit\":\"%s\",\"samples\":%d,\"min\":%.6g,"
-              "\"max\":%.6g%s}\n",
+              "\"max\":%.6g%s,\"thermal_state\":\"%s\"}\n",
               json_escape(name).c_str(), value, json_escape(unit).c_str(), s.samples, s.min, s.max,
-              extra.c_str());
+              extra.c_str(), thermal_state().c_str());
   std::fflush(stdout);
 }
 

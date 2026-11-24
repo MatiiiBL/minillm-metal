@@ -306,11 +306,10 @@ struct Row {
 };
 std::vector<Row> g_rows;
 
-/// Emits one BENCH line (with the thermal state at the time) and keeps it for
-/// the summary table.
+/// Emits one BENCH line (bench::emit adds the thermal state at the time) and
+/// keeps it for the summary table.
 void report(const std::string& name, const std::string& unit, const bench::Stats& s, Extra extra,
             const std::string& detail) {
-  extra.text("thermal_state", bench::thermal_state());
   bench::emit(name, s.median, unit, s, extra.str());
   g_rows.push_back({name, unit, s, detail});
 }

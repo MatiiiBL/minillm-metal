@@ -1,0 +1,26 @@
+minillm_bench — release build, clang 21.0.0 (clang-2100.0.123.102), 10 hardware threads
+threads kernels run on 10, 4 thread(s) (--threads)
+pool    --threads 0 resolves to 10; calls below the large-work size use at most 4 (hw.nperflevels 2, 4 of 10 hardware threads in the fastest)
+model   models/SmolLM2-135M: 30 layers, hidden 576, mlp 1536, heads 9/3 x 64, vocab 49152
+shapes  prefill = 128 tokens; decode = 1 token at context 160
+timing  7 samples per measurement after a warm-up; op samples last >= 50 ms
+
+== whole model — 30 layers, 128-token synthetic prompt, greedy decode ==
+
+                           thr         median    +/-            min            max  runs
+prefill (128 tokens)        10   2272.0 tok/s   2.9%   2152.2 tok/s   2282.4 tok/s     7
+decode (32 tokens)          10    134.2 tok/s   4.8%    121.9 tok/s    134.8 tok/s     7
+prefill (128 tokens)         4   1320.2 tok/s   1.4%   1316.5 tok/s   1354.8 tok/s     7
+decode (32 tokens)           4    128.0 tok/s   3.0%    120.5 tok/s    128.1 tok/s     7
+peak RSS                      591.9 MiB  (load + prefill + decode)
+
+peak RSS of the whole run: 591.9 MiB
+
+6 measurement(s), 0 skipped
+
+BENCH {"name":"model.prefill","threads":10,"value":2272.01,"unit":"tok/s","iterations":7,"samples":7,"min":2152.22,"max":2282.38}
+BENCH {"name":"model.decode","threads":10,"value":134.214,"unit":"tok/s","iterations":7,"samples":7,"min":121.865,"max":134.759}
+BENCH {"name":"model.prefill","threads":4,"value":1320.18,"unit":"tok/s","iterations":7,"samples":7,"min":1316.54,"max":1354.76}
+BENCH {"name":"model.decode","threads":4,"value":128.003,"unit":"tok/s","iterations":7,"samples":7,"min":120.531,"max":128.133}
+BENCH {"name":"memory.peak_rss.model","threads":10,"value":591.938,"unit":"MiB","iterations":1}
+BENCH {"name":"memory.peak_rss.process","threads":10,"value":591.938,"unit":"MiB","iterations":1}

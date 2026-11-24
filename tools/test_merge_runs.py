@@ -24,9 +24,9 @@ def run_file(d, i, rows, meta=None):
     return path
 
 
-def merge(d, paths):
+def merge(d, paths, *flags):
     out = os.path.join(d, "merged.jsonl")
-    p = subprocess.run([sys.executable, SCRIPT, out, *paths], capture_output=True, text=True)
+    p = subprocess.run([sys.executable, SCRIPT, *flags, out, *paths], capture_output=True, text=True)
     rows = []
     if p.returncode == 0:
         with open(out) as f:
@@ -86,6 +86,40 @@ class MergeRuns(unittest.TestCase):
             paths = [run_file(d, 1, [row("k", 1.0, 1, 1)]), run_file(d, 2, [row("k", 1.0, 1, 1)], dict(META, dirty=True))]
             p, _ = merge(d, paths)
             self.assertNotEqual(p.returncode, 0)
+
+    def test_refuses_a_run_kept_contended_unless_allowed(self):
+        with tempfile.TemporaryDirectory() as d:
+            paths = [run_file(d, i, [row("k", 1.0, 1, 1)]) for i in (1, 2)]
+            with open(paths[1], "a") as f:
+                f.write('META {"program":"run_benchmarks","run":2,"contended_samples":7,"kept_contended":true}\n')
+            p, _ = merge(d, paths)
+            self.assertNotEqual(p.returncode, 0)
+            self.assertIn("contention", p.stderr)
+            p, rows = merge(d, paths, "--allow-contended")
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertEqual(len(rows), 1)
+
+    def test_old_output_with_3_contended_samples_counts_as_contended(self):
+        with tempfile.TemporaryDirectory() as d:
+            paths = [run_file(d, i, [row("k", 1.0, 1, 1)]) for i in (1, 2)]
+            with open(paths[0], "a") as f:
+                f.write('META {"program":"run_benchmarks","run":1,"contended_samples":3}\n')
+            with open(paths[1], "a") as f:
+                f.write('META {"program":"run_benchmarks","run":2,"contended_samples":2,"kept_contended":false}\n')
+            p, _ = merge(d, paths)
+            self.assertNotEqual(p.returncode, 0)
+            self.assertIn("run1.out", p.stderr)
+            self.assertNotIn("run2.out", p.stderr)
+
+    def test_keeps_each_runs_thermal_state(self):
+        with tempfile.TemporaryDirectory() as d:
+            paths = [run_file(d, 1, [row("k", 2.0, 2, 2, thermal_state="nominal")]),
+                     run_file(d, 2, [row("k", 1.0, 1, 1, thermal_state="fair")]),
+                     run_file(d, 3, [row("k", 3.0, 3, 3, thermal_state="nominal")])]
+            p, (r,) = merge(d, paths)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertEqual(r["run_thermal_states"], ["nominal", "fair", "nominal"])
+            self.assertEqual(r["thermal_state"], "nominal")  # the median run's own
 
 
 if __name__ == "__main__":

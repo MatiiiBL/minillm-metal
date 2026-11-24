@@ -25,7 +25,11 @@ a benchmark printed into its output file.
 
 **Three runs, merged.** Each benchmark runs `RUNS` times (default 3) as
 separate processes, interleaved (ceilings, kernels, model, ceilings, ...)
-with a 60 s cool-down before each. `tools/merge_runs.py` merges a
+with a 60 s cool-down before each. The model benchmark is three processes
+per run, one per weight format (`mm_bench_model --dtype`), each with its own
+cool-down and gate, in an order that rotates from run to run (BF16, Q8_0,
+F32; then Q8_0, F32, BF16; then F32, BF16, Q8_0); a run's three outputs are
+joined into `model.run<i>.out`. Heat is the reason, below. `tools/merge_runs.py` merges a
 benchmark's runs into `results/<bench>.jsonl`: for every row it keeps the
 whole row of the run whose median is the median of the run medians (so GB/s
 and GFLOP/s stay consistent with its time), widens `min` and `max` to every
@@ -39,38 +43,71 @@ alone, that kernel took 12.1, 12.1, 12.2 and 14.8 µs: something fixed when a
 case starts (where its arena lands in memory, most likely) sets its speed
 for the whole case, so a single process run is not a reproducible number.
 
-**A quiet machine, checked, not assumed.** Before every run the script
-waits for `tools/quiet_gate.sh all`: the GPU idle (IORegistry's device
-utilization), no process above 20% CPU in `top`'s instantaneous figures, and
-a load average under 3, three checks in a row. During the run,
+**A quiet, cool machine, checked, not assumed.** Before every run the
+script waits for `tools/quiet_gate.sh all`: the GPU idle (IORegistry's
+device utilization), no process above 20% CPU in `top`'s instantaneous
+figures, a load average under 3, and the thermal state `nominal`
+(`build/release/bench/mm_thermal_state`, which prints NSProcessInfo's
+thermal state), three checks in a row. During the run,
 `tools/watch_contention.sh` samples `top` every ~2 s and records any other
-process above 25% CPU. A run with 3 or more such samples is set aside
-(`<bench>.run<i>.contended<k>.out`) and repeated, up to `MAX_ATTEMPTS`
-(default 3); every run's output ends with a
-`META {"program":"run_benchmarks",...}` line saying what the watcher saw, and
-`results/summary.md` lists it per run. A gate at the start alone was not
-enough: macOS's media analysis daemon paused while the gate looked and
-resumed minutes into a run, and the CPU baseline lost 5-45% of its tok/s
+process above 25% CPU (anything but the benchmark's own PID, `top` and
+`kernel_task`; another worktree's `mm_*` benchmark counts). A run with 3 or
+more such samples is set aside (`<unit>.run<i>.contended<k>.out`) and
+repeated, up to `MAX_ATTEMPTS` (default 5); a run still contended after that
+stops the script. `ALLOW_CONTENDED=1` keeps it instead, marked
+`"kept_contended":true`, and `tools/merge_runs.py` refuses such a run unless
+given `--allow-contended` (which `ALLOW_CONTENDED=1` passes). Every run's
+output ends with a `META {"program":"run_benchmarks",...}` line: what the
+watcher saw, and the settings it ran under (`quiet_gate`, `gate_thermal`,
+`watch_limit`, `max_attempts`, `cooldown_s`); `results/summary.md` lists the
+watcher's count per process and prints a WARNING for a run kept contended or
+run without the gate. A gate at the start alone was not enough: macOS's media
+analysis daemon paused while the gate looked and resumed minutes into a run,
+and the CPU baseline lost 5-45% of its tok/s
 (`results/superseded/20261124T031842Z`).
 
-Quiet by the watcher's measure is not the same as quiet for the CPU
-baseline. minillm's engine splits each of about 240 ops per decode step
-into chunks for ten spinning threads and waits for the last chunk, so it is
-far more exposed to other load than a GPU command buffer is. Its
-compute-bound rows (Q8_0 decode and prefill above all) have lost up to 40%
-in a run the watcher passed, while the GPU's rows and the CPU's BF16
-decode moved by a few percent. A repeat of the model
-benchmark that passed the watcher in every run measured the CPU's Q8_0
-decode at 208-271 tok/s against 358 in the quoted run
-(results/superseded/20261124T050007Z). The quoted run is the pre-declared
-one, and the one with the faster CPU; docs/roofline.md says which ratios
-carry that uncertainty.
+**Heat: why each weight format gets its own process.** This MacBook Air is
+fanless, and a few minutes of sustained load slow minillm's CPU engine far
+more than they slow the GPU. Until commit `ced6f62` the model benchmark ran
+all three formats in one 4-minute process, always BF16, then Q8_0, then F32,
+and every such process ended in thermal state `fair`. An independent
+reproduction found the CPU's Q8_0 and F32 rows 8-78% faster when each format
+ran alone from a cool machine, and minillm's own `minillm_bench` (built out
+of tree from the same minillm commit) agreed with the lone runs within 2%.
+Three fresh processes run back to back (BF16, Q8_0, F32) reproduced the slow
+numbers, so it is heat, not anything left over inside the process
+([results/heat/](../results/heat/README.md)):
+
+| row (`ced6f62`) | engine | alone, cool | right after BF16 (2 min of load) | after BF16 and Q8_0 (4 min) | one process, as quoted before |
+| --- | --- | ---: | ---: | ---: | ---: |
+| F32 prefill, 512 tokens | CPU | 2,194 | 1,822 | 1,295 | 1,319 |
+| | GPU | 8,485 | 8,435 | 8,235 | 8,212 |
+| F32 decode, context 128 | CPU | 131.9 | 133.4 | 108.6 | 109.8 |
+| | GPU | 151.8 | 151.7 | 149.4 | 149.9 |
+| Q8_0 decode, context 128 | CPU | 427.7 | 353.4 \* | | 358.2 |
+| | GPU | 379.1 | 376.5 \* | | 379.8 |
+
+(tok/s, one run each, median of 7 samples; "alone, cool" is the first of
+the reviewer's three lone runs, `--filter .f32.` / `--filter .q8_0.`; \* the
+Q8_0 process of the three in a row, during which mediaanalysisd ran at
+35-42% in 3 watcher samples.) The GPU
+lost 0-3% where the CPU lost up to 41%. Alternating CPU and GPU samples does
+not make heat fair: both engines meet the same temperature, but the CPU
+engine, on all ten cores, is the one that slows. A cool start per format
+removes the bias between formats; within one format's 1-2 minutes the
+machine can still warm, and every BENCH line records the thermal state at
+the end of its samples (`thermal_state`; merged rows keep each run's in
+`run_thermal_states`), and `results/summary.md` marks with † a row that any
+run measured above `nominal`. The quoted numbers are therefore cool-machine
+numbers, the condition a short interactive job sees; a workload that keeps
+the CPU busy for minutes on this machine gets less from the CPU engine.
 
 Run nothing else on the machine meanwhile, GPU or CPU: two benchmarks
 running at once make each other's numbers meaningless (this was observed
 during development: medians 3-10x off their minimum). The machine is a
 fanless MacBook Air: each binary ends with a second `META` line carrying
-`thermal_state_end` and `"throttled": true|false`. A run that ends `serious`
+`thermal_state_end` and `"throttled": true|false`, and every BENCH line
+carries the `thermal_state` at the end of its samples. A run that ends `serious`
 or `critical` was throttled: the binary warns on stderr and `roofline.py`
 warns again. Do not quote such a run.
 
@@ -83,7 +120,7 @@ What this M4 can actually do, measured rather than quoted from a datasheet:
 | Line | What |
 | --- | --- |
 | `ceiling.gpu.read_bw` | streaming read of a buffer far larger than the GPU's caches, best launch configuration, GB/s |
-| `ceiling.gpu.copy_bw`, `write_bw` | the same for copy (read + write bytes) and write |
+| `ceiling.gpu.copy_bw`, `write_bw` | the best streaming copy (read + write bytes) and write over a narrower launch grid than the read's (threadgroups 256/1024, unroll 4/8): a reference, not an upper bound (a copy-shaped embedding gather reaches 103 GB/s) |
 | `bw.gpu.read.<bytes>` | read bandwidth against working-set size: where the caches end |
 | `ceiling.gpu.fma_f32` | peak fp32 FMA throughput, GFLOP/s (2 per FMA) |
 | `ceiling.gpu.mma_f32` | peak `simdgroup_multiply_accumulate` throughput on `simdgroup_float8x8`, GFLOP/s |
@@ -131,8 +168,8 @@ Attention, f32, SmolLM2's 9/3 heads of 64, `start_pos` = context − n:
 
 Each case has a `fast` row, a `naive` row at m = 1 and m = 128 and for
 decode and prefill attention (one decode and one prefill size show the gap;
-`rope_store_kv` has one implementation), and a `cpu` row: 170 cases, 380
-rows. A row's name is `<regime>.<op>.<shape>.<dtype>.<impl>`, e.g.
+`rope_store_kv` has one implementation), and a `cpu` row: 177 cases, 394
+rows (177 fast, 40 naive, 177 cpu). A row's name is `<regime>.<op>.<shape>.<dtype>.<impl>`, e.g.
 `batch.swiglu.m8.bf16.fast`; `--filter SUBSTRING` keeps the rows whose name
 contains it (`--filter .q8_0.`, `--filter prefill.attention`).
 `--list` prints every selected row with its bytes, FLOPs and rotation and
@@ -233,7 +270,12 @@ It **refuses** (exit status 1, nothing written) when any GPU row, fast or
 naive, is more than 3% above its roof, a CPU row streams faster than the
 CPU's measured read bandwidth, or a row rotated less than 192 MB (or names
 no kernels). Each of these means the accounting or the rotation is wrong,
-not that the kernel is good. It warns about dirty or unknown trees and
+not that the kernel is good. (The rotation check guards against a binary
+built with a smaller `kColdBytes`; that each call's data is distinct is
+proved by `--check`, not by this gate.) Its table gives, next to each row's
+share of the roof, every run's share and the spread of the run medians, and
+marks with ‡ a row whose runs disagree by more than 1.15x: placement between
+processes, above, not a property of the kernel. It warns about dirty or unknown trees and
 throttled runs. `tools/test_roofline.py` tests these rules on synthetic
 results, `tools/test_merge_runs.py` the merge rules, and
 `tools/test_run_benchmarks.sh` the run script's runs and provenance
@@ -253,7 +295,14 @@ minillm's CPU engine (`minillm::Model`, its default threading) against
 
 Wall clock for both, including for the GPU recording, submitting and waiting
 on the command buffer; the GPU's execution time is reported next to it. CPU
-and GPU samples alternate so drift (heat) hits both. Median of 7.
+and GPU samples alternate, so slow drift within one measurement is shared;
+heat is not shared fairly (above), hence one process per format from a cool
+start. Median of 7. `--dtype bf16,q8_0,f32` picks the formats and their
+order; `--filter S` keeps rows whose name contains S, and a trailing `$`
+anchors it (`--filter 'decode.bf16.ctx128.b1$'` is that row alone, not
+`...b16` too). `results/summary.md` gives the GPU/CPU ratio as the median of
+the runs' own ratios (each run measures both engines in one process), with
+its range.
 
 The untimed prefill pass is there because of that alternation: during each
 CPU sample (0.1-0.4 s) the GPU sits idle and clocks down, and a 10-70 ms

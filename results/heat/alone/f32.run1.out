@@ -1,0 +1,35 @@
+META {"program":"mm_bench_model","machine":"Mac16,12","cpu":"Apple M4","perf_cores":4,"eff_cores":6,"memory_gib":16,"macos":"27.0.1","gpu":"Apple M4","gpu_cores":10,"commit":"ced6f6274e7eb461519b02dde8830b42c8d8b847","dirty":false,"minillm_commit":"bb175958c4718f47f9609d5fa4c933b3a26eb255","minillm_dirty":false,"build_type":"Release","compiler":"AppleClang-21.0.0.21000099","thermal_state":"nominal"}
+BENCH {"name":"model.prefill.f32.n16","value":1590.35,"unit":"tok/s","samples":7,"min":1481.51,"max":1618.98,"engine":"cpu","dtype":"f32","tokens":16,"threads":10}
+model.prefill.f32.n16                cpu  f32       1590.3 tok/s  [   1481.5,    1619.0]
+BENCH {"name":"model.prefill.f32.n16","value":1665.31,"unit":"tok/s","samples":7,"min":1648.08,"max":1733.16,"engine":"gpu","dtype":"f32","tokens":16,"gpu_exec_ms":8.983375,"dispatches":304}
+model.prefill.f32.n16                gpu  f32       1665.3 tok/s  [   1648.1,    1733.2]
+BENCH {"name":"model.prefill.f32.n64","value":2138.82,"unit":"tok/s","samples":7,"min":2125.22,"max":2144.78,"engine":"cpu","dtype":"f32","tokens":64,"threads":10}
+model.prefill.f32.n64                cpu  f32       2138.8 tok/s  [   2125.2,    2144.8]
+BENCH {"name":"model.prefill.f32.n64","value":5195.24,"unit":"tok/s","samples":7,"min":5178.5,"max":5241.55,"engine":"gpu","dtype":"f32","tokens":64,"gpu_exec_ms":11.583667,"dispatches":304}
+model.prefill.f32.n64                gpu  f32       5195.2 tok/s  [   5178.5,    5241.6]
+BENCH {"name":"model.prefill.f32.n128","value":2257.78,"unit":"tok/s","samples":7,"min":1867.84,"max":2294.98,"engine":"cpu","dtype":"f32","tokens":128,"threads":10}
+model.prefill.f32.n128               cpu  f32       2257.8 tok/s  [   1867.8,    2295.0]
+BENCH {"name":"model.prefill.f32.n128","value":6754.59,"unit":"tok/s","samples":7,"min":6726.35,"max":7033.03,"engine":"gpu","dtype":"f32","tokens":128,"gpu_exec_ms":18.519208,"dispatches":304}
+model.prefill.f32.n128               gpu  f32       6754.6 tok/s  [   6726.4,    7033.0]
+BENCH {"name":"model.prefill.f32.n256","value":2264.92,"unit":"tok/s","samples":7,"min":1868.44,"max":2274.69,"engine":"cpu","dtype":"f32","tokens":256,"threads":10}
+model.prefill.f32.n256               cpu  f32       2264.9 tok/s  [   1868.4,    2274.7]
+BENCH {"name":"model.prefill.f32.n256","value":7666.56,"unit":"tok/s","samples":7,"min":7648.75,"max":7887.6,"engine":"gpu","dtype":"f32","tokens":256,"gpu_exec_ms":32.963750,"dispatches":304}
+model.prefill.f32.n256               gpu  f32       7666.6 tok/s  [   7648.7,    7887.6]
+BENCH {"name":"model.prefill.f32.n512","value":2194.03,"unit":"tok/s","samples":7,"min":2138.64,"max":2205.04,"engine":"cpu","dtype":"f32","tokens":512,"threads":10}
+model.prefill.f32.n512               cpu  f32       2194.0 tok/s  [   2138.6,    2205.0]
+BENCH {"name":"model.prefill.f32.n512","value":8484.79,"unit":"tok/s","samples":7,"min":8432.92,"max":8594.77,"engine":"gpu","dtype":"f32","tokens":512,"gpu_exec_ms":59.841708,"dispatches":304}
+model.prefill.f32.n512               gpu  f32       8484.8 tok/s  [   8432.9,    8594.8]
+BENCH {"name":"model.decode.f32.ctx16.b1","value":139.341,"unit":"tok/s","samples":7,"min":130.345,"max":139.522,"engine":"cpu","dtype":"f32","tokens":32,"threads":10}
+model.decode.f32.ctx16.b1            cpu  f32        139.3 tok/s  [    130.3,     139.5]
+BENCH {"name":"model.decode.f32.ctx16.b1","value":152.647,"unit":"tok/s","samples":7,"min":152.111,"max":157.83,"engine":"gpu","dtype":"f32","tokens":32,"gpu_exec_ms_per_step":6.153276,"dispatches":244}
+model.decode.f32.ctx16.b1            gpu  f32        152.6 tok/s  [    152.1,     157.8]
+BENCH {"name":"model.decode.f32.ctx128.b1","value":131.883,"unit":"tok/s","samples":7,"min":123.435,"max":134.276,"engine":"cpu","dtype":"f32","tokens":32,"threads":10}
+model.decode.f32.ctx128.b1           cpu  f32        131.9 tok/s  [    123.4,     134.3]
+BENCH {"name":"model.decode.f32.ctx128.b1","value":151.823,"unit":"tok/s","samples":7,"min":151.399,"max":155.241,"engine":"gpu","dtype":"f32","tokens":32,"gpu_exec_ms_per_step":6.182083,"dispatches":274}
+model.decode.f32.ctx128.b1           gpu  f32        151.8 tok/s  [    151.4,     155.2]
+BENCH {"name":"model.decode.f32.ctx512.b1","value":123.997,"unit":"tok/s","samples":7,"min":116.223,"max":124.465,"engine":"cpu","dtype":"f32","tokens":32,"threads":10}
+model.decode.f32.ctx512.b1           cpu  f32        124.0 tok/s  [    116.2,     124.5]
+BENCH {"name":"model.decode.f32.ctx512.b1","value":146.313,"unit":"tok/s","samples":7,"min":145.835,"max":146.585,"engine":"gpu","dtype":"f32","tokens":32,"gpu_exec_ms_per_step":6.430788,"dispatches":274}
+model.decode.f32.ctx512.b1           gpu  f32        146.3 tok/s  [    145.8,     146.6]
+META {"program":"mm_bench_model","thermal_state_end":"nominal","throttled":false,"cpu_threads":10,"kernel_library_compile_ms":1.5,"tuning":{"matvec_max_m":0,"matvec_simdgroups":0,"mma_tile":0,"attention_simdgroups":0,"attention_splits":0,"attention_vblock":0,"attention_rows":0,"attention_mma":0}}
+mm_bench_model: thermal state at end: nominal

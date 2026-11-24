@@ -1,0 +1,55 @@
+META {"program":"mm_bench_model","machine":"Mac16,12","cpu":"Apple M4","perf_cores":4,"eff_cores":6,"memory_gib":16,"macos":"27.0.1","gpu":"Apple M4","gpu_cores":10,"commit":"ced6f6274e7eb461519b02dde8830b42c8d8b847","dirty":false,"minillm_commit":"bb175958c4718f47f9609d5fa4c933b3a26eb255","minillm_dirty":false,"build_type":"Release","compiler":"AppleClang-21.0.0.21000099","thermal_state":"nominal"}
+BENCH {"name":"model.prefill.q8_0.n16","value":1638.99,"unit":"tok/s","samples":7,"min":1486.15,"max":1652.39,"engine":"cpu","dtype":"q8_0","tokens":16,"threads":10}
+model.prefill.q8_0.n16               cpu  q8_0      1639.0 tok/s  [   1486.1,    1652.4]
+BENCH {"name":"model.prefill.q8_0.n16","value":2220.28,"unit":"tok/s","samples":7,"min":1387.24,"max":2287.5,"engine":"gpu","dtype":"q8_0","tokens":16,"gpu_exec_ms":6.442125,"dispatches":304}
+model.prefill.q8_0.n16               gpu  q8_0      2220.3 tok/s  [   1387.2,    2287.5]
+BENCH {"name":"model.prefill.q8_0.n64","value":2160.57,"unit":"tok/s","samples":7,"min":2118.99,"max":2167.43,"engine":"cpu","dtype":"q8_0","tokens":64,"threads":10}
+model.prefill.q8_0.n64               cpu  q8_0      2160.6 tok/s  [   2119.0,    2167.4]
+BENCH {"name":"model.prefill.q8_0.n64","value":5361.93,"unit":"tok/s","samples":7,"min":4194.75,"max":5831.17,"engine":"gpu","dtype":"q8_0","tokens":64,"gpu_exec_ms":11.275750,"dispatches":304}
+model.prefill.q8_0.n64               gpu  q8_0      5361.9 tok/s  [   4194.7,    5831.2]
+BENCH {"name":"model.prefill.q8_0.n128","value":2188.53,"unit":"tok/s","samples":7,"min":2024.02,"max":2213.2,"engine":"cpu","dtype":"q8_0","tokens":128,"threads":10}
+model.prefill.q8_0.n128              cpu  q8_0      2188.5 tok/s  [   2024.0,    2213.2]
+BENCH {"name":"model.prefill.q8_0.n128","value":7656.48,"unit":"tok/s","samples":7,"min":7619.22,"max":8021.03,"engine":"gpu","dtype":"q8_0","tokens":128,"gpu_exec_ms":16.241875,"dispatches":304}
+model.prefill.q8_0.n128              gpu  q8_0      7656.5 tok/s  [   7619.2,    8021.0]
+BENCH {"name":"model.prefill.q8_0.n256","value":2324.57,"unit":"tok/s","samples":7,"min":2065.67,"max":2334.28,"engine":"cpu","dtype":"q8_0","tokens":256,"threads":10}
+model.prefill.q8_0.n256              cpu  q8_0      2324.6 tok/s  [   2065.7,    2334.3]
+BENCH {"name":"model.prefill.q8_0.n256","value":8486.38,"unit":"tok/s","samples":7,"min":8453.29,"max":8690.68,"engine":"gpu","dtype":"q8_0","tokens":256,"gpu_exec_ms":29.707250,"dispatches":304}
+model.prefill.q8_0.n256              gpu  q8_0      8486.4 tok/s  [   8453.3,    8690.7]
+BENCH {"name":"model.prefill.q8_0.n512","value":2285.89,"unit":"tok/s","samples":7,"min":1961.52,"max":2333.43,"engine":"cpu","dtype":"q8_0","tokens":512,"threads":10}
+model.prefill.q8_0.n512              cpu  q8_0      2285.9 tok/s  [   1961.5,    2333.4]
+BENCH {"name":"model.prefill.q8_0.n512","value":8871.89,"unit":"tok/s","samples":7,"min":8846.47,"max":8878.29,"engine":"gpu","dtype":"q8_0","tokens":512,"gpu_exec_ms":57.315417,"dispatches":304}
+model.prefill.q8_0.n512              gpu  q8_0      8871.9 tok/s  [   8846.5,    8878.3]
+BENCH {"name":"model.decode.q8_0.ctx16.b1","value":450.771,"unit":"tok/s","samples":7,"min":449.148,"max":451.606,"engine":"cpu","dtype":"q8_0","tokens":32,"threads":10}
+model.decode.q8_0.ctx16.b1           cpu  q8_0       450.8 tok/s  [    449.1,     451.6]
+BENCH {"name":"model.decode.q8_0.ctx16.b1","value":339.432,"unit":"tok/s","samples":7,"min":335.989,"max":342.812,"engine":"gpu","dtype":"q8_0","tokens":32,"gpu_exec_ms_per_step":2.283482,"dispatches":244}
+model.decode.q8_0.ctx16.b1           gpu  q8_0       339.4 tok/s  [    336.0,     342.8]
+BENCH {"name":"model.decode.q8_0.ctx128.b1","value":428.231,"unit":"tok/s","samples":7,"min":299.645,"max":428.91,"engine":"cpu","dtype":"q8_0","tokens":32,"threads":10}
+model.decode.q8_0.ctx128.b1          cpu  q8_0       428.2 tok/s  [    299.6,     428.9]
+BENCH {"name":"model.decode.q8_0.ctx128.b1","value":377.229,"unit":"tok/s","samples":7,"min":373.826,"max":411.637,"engine":"gpu","dtype":"q8_0","tokens":32,"gpu_exec_ms_per_step":2.250066,"dispatches":274}
+model.decode.q8_0.ctx128.b1          gpu  q8_0       377.2 tok/s  [    373.8,     411.6]
+BENCH {"name":"model.decode.q8_0.ctx512.b1","value":332.441,"unit":"tok/s","samples":7,"min":239.407,"max":337.86,"engine":"cpu","dtype":"q8_0","tokens":32,"threads":10}
+model.decode.q8_0.ctx512.b1          cpu  q8_0       332.4 tok/s  [    239.4,     337.9]
+BENCH {"name":"model.decode.q8_0.ctx512.b1","value":358.204,"unit":"tok/s","samples":7,"min":353.734,"max":388.958,"engine":"gpu","dtype":"q8_0","tokens":32,"gpu_exec_ms_per_step":2.380526,"dispatches":274}
+model.decode.q8_0.ctx512.b1          gpu  q8_0       358.2 tok/s  [    353.7,     389.0]
+BENCH {"name":"model.decode.q8_0.ctx128.b2","value":398.261,"unit":"tok/s","samples":7,"min":282.083,"max":402.41,"engine":"cpu","dtype":"q8_0","tokens":64,"batch":2,"threads":10}
+model.decode.q8_0.ctx128.b2          cpu  q8_0       398.3 tok/s  [    282.1,     402.4]
+BENCH {"name":"model.decode.q8_0.ctx128.b2","value":710.95,"unit":"tok/s","samples":7,"min":693.697,"max":736.664,"engine":"gpu","dtype":"q8_0","tokens":64,"batch":2,"gpu_exec_ms_per_step":2.394648,"dispatches":274}
+model.decode.q8_0.ctx128.b2          gpu  q8_0       711.0 tok/s  [    693.7,     736.7]
+BENCH {"name":"model.decode.q8_0.ctx128.b4","value":354.327,"unit":"tok/s","samples":7,"min":332.675,"max":389.163,"engine":"cpu","dtype":"q8_0","tokens":128,"batch":4,"threads":10}
+model.decode.q8_0.ctx128.b4          cpu  q8_0       354.3 tok/s  [    332.7,     389.2]
+BENCH {"name":"model.decode.q8_0.ctx128.b4","value":1168.89,"unit":"tok/s","samples":7,"min":1164.87,"max":1180.19,"engine":"gpu","dtype":"q8_0","tokens":128,"batch":4,"gpu_exec_ms_per_step":3.004827,"dispatches":274}
+model.decode.q8_0.ctx128.b4          gpu  q8_0      1168.9 tok/s  [   1164.9,    1180.2]
+BENCH {"name":"model.decode.q8_0.ctx128.b8","value":370.412,"unit":"tok/s","samples":7,"min":343.297,"max":376.493,"engine":"cpu","dtype":"q8_0","tokens":256,"batch":8,"threads":10}
+model.decode.q8_0.ctx128.b8          cpu  q8_0       370.4 tok/s  [    343.3,     376.5]
+BENCH {"name":"model.decode.q8_0.ctx128.b8","value":1208.15,"unit":"tok/s","samples":7,"min":1194.36,"max":1237.58,"engine":"gpu","dtype":"q8_0","tokens":256,"batch":8,"gpu_exec_ms_per_step":6.142965,"dispatches":334}
+model.decode.q8_0.ctx128.b8          gpu  q8_0      1208.1 tok/s  [   1194.4,    1237.6]
+BENCH {"name":"model.decode.q8_0.ctx128.b16","value":339.765,"unit":"tok/s","samples":7,"min":331.781,"max":365.314,"engine":"cpu","dtype":"q8_0","tokens":512,"batch":16,"threads":10}
+model.decode.q8_0.ctx128.b16         cpu  q8_0       339.8 tok/s  [    331.8,     365.3]
+BENCH {"name":"model.decode.q8_0.ctx128.b16","value":1845.03,"unit":"tok/s","samples":7,"min":1840.5,"max":1916.34,"engine":"gpu","dtype":"q8_0","tokens":512,"batch":16,"gpu_exec_ms_per_step":8.196999,"dispatches":304}
+model.decode.q8_0.ctx128.b16         gpu  q8_0      1845.0 tok/s  [   1840.5,    1916.3]
+BENCH {"name":"model.decode.q8_0.ctx128.b32","value":334.095,"unit":"tok/s","samples":7,"min":325.497,"max":336.348,"engine":"cpu","dtype":"q8_0","tokens":1024,"batch":32,"threads":10}
+model.decode.q8_0.ctx128.b32         cpu  q8_0       334.1 tok/s  [    325.5,     336.3]
+BENCH {"name":"model.decode.q8_0.ctx128.b32","value":2996.84,"unit":"tok/s","samples":7,"min":2630.79,"max":3090.82,"engine":"gpu","dtype":"q8_0","tokens":1024,"batch":32,"gpu_exec_ms_per_step":10.085447,"dispatches":304}
+model.decode.q8_0.ctx128.b32         gpu  q8_0      2996.8 tok/s  [   2630.8,    3090.8]
+META {"program":"mm_bench_model","thermal_state_end":"fair","throttled":false,"cpu_threads":10,"kernel_library_compile_ms":1.6,"tuning":{"matvec_max_m":0,"matvec_simdgroups":0,"mma_tile":0,"attention_simdgroups":0,"attention_splits":0,"attention_vblock":0,"attention_rows":0,"attention_mma":0}}
+mm_bench_model: thermal state at end: fair

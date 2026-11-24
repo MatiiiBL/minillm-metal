@@ -30,6 +30,17 @@ printf 'MINILLM_DIR:PATH=%s\n' "$tmp/minillm" >"$tmp/repo/build/release/CMakeCac
 printf '#!/bin/sh\nsleep "${STUB_SLEEP:-0}"\necho "META {\\"machine\\":\\"stub\\"}"\necho "BENCH {\\"name\\":\\"k\\",\\"value\\":1,\\"min\\":1,\\"max\\":1}"\necho "stub: WARNING: from the stub" >&2\n' \
   >"$tmp/repo/build/release/bench/mm_bench_kernels"
 chmod +x "$tmp/repo/build/release/bench/mm_bench_kernels"
+cat >"$tmp/repo/build/release/bench/mm_bench_model" <<'STUB'
+#!/bin/sh
+d=all
+while [ $# -gt 0 ]; do
+  [ "$1" = "--dtype" ] && d="$2" && shift
+  shift
+done
+echo 'META {"machine":"stub"}'
+echo "BENCH {\"name\":\"m.$d\",\"value\":1,\"min\":1,\"max\":1}"
+STUB
+chmod +x "$tmp/repo/build/release/bench/mm_bench_model"
 printf 'build/\nresults/\n' >"$tmp/repo/.gitignore"
 git_quiet -C "$tmp/repo" init
 git_quiet -C "$tmp/repo" add .
@@ -37,10 +48,11 @@ git_quiet -C "$tmp/repo" commit -m init
 printf '#!/bin/sh\nexit 0\n' >"$tmp/bin/cmake"
 chmod +x "$tmp/bin/cmake"
 
-run() {  # run <expected status> <label> [env...]
+BENCHES=kernels
+run() {  # run <expected status> <label> [env...]; runs the benchmarks in $BENCHES
   local want="$1" label="$2" out
   shift 2
-  out="$(env PATH="$tmp/bin:$PATH" COOLDOWN_SECONDS=0 QUIET_GATE=0 "$@" bash "$tmp/repo/tools/run_benchmarks.sh" kernels 2>&1)"
+  out="$(env PATH="$tmp/bin:$PATH" COOLDOWN_SECONDS=0 QUIET_GATE=0 "$@" bash "$tmp/repo/tools/run_benchmarks.sh" $BENCHES 2>&1)"
   local got=$?
   if [[ $got -ne $want ]]; then
     echo "FAIL: $label: exit $got, want $want"
@@ -63,13 +75,43 @@ latest="$(ls -d "$tmp/repo/results/raw/"* | tail -1)"
 [[ $(ls "$latest"/kernels.run*.out | wc -l) -eq 1 ]] || { echo "FAIL: RUNS=1 did not run once"; fails=$((fails + 1)); }
 grep -q '"program":"run_benchmarks".*"contended_samples":' "$latest/kernels.run1.out" ||
   { echo "FAIL: a run's output does not record what the watcher saw"; fails=$((fails + 1)); }
+grep -q '"kept_contended":false,"quiet_gate":false,"gate_thermal":[a-z]*,"watch_limit":25,"max_attempts":5,"cooldown_s":0' \
+  "$latest/kernels.run1.out" || { echo "FAIL: a run's META does not record the gate and watcher settings"; fails=$((fails + 1)); }
 sleep 1
 # Every other process counts as contention (limit -1) and the stub runs long
-# enough to be sampled: the run is repeated, then kept with a WARNING.
-run 0 "a contended run is repeated, then kept with a warning" RUNS=1 MAX_ATTEMPTS=2 WATCH_LIMIT=-1 STUB_SLEEP=9
+# enough to be sampled: the run is repeated, then the script stops.
+run 1 "a run still contended after MAX_ATTEMPTS stops the script" RUNS=1 MAX_ATTEMPTS=2 WATCH_LIMIT=-1 STUB_SLEEP=9
 latest="$(ls -d "$tmp/repo/results/raw/"* | tail -1)"
 [[ -f "$latest/kernels.run1.contended1.out" ]] || { echo "FAIL: the contended attempt was not kept aside"; fails=$((fails + 1)); }
-grep -q "still contended after 2 attempts" <<<"$LAST_OUT" || { echo "FAIL: no warning for a run still contended"; fails=$((fails + 1)); }
+grep -q "still contended after 2 attempts.*stopping" <<<"$LAST_OUT" || { echo "FAIL: no stop for a run still contended"; fails=$((fails + 1)); }
+[[ ! -e "$latest/kernels.run1.out" && -f "$latest/kernels.run1.contended2.out" ]] ||
+  { echo "FAIL: the last contended attempt was left under the normal name"; fails=$((fails + 1)); }
+grep -q '"attempt":2,"contended_samples":[3-9][0-9]*,.*"kept_contended":false' "$latest/kernels.run1.contended2.out" 2>/dev/null ||
+  { echo "FAIL: the last contended attempt has no run_benchmarks META"; fails=$((fails + 1)); }
+ls "$latest"/*.contention >/dev/null 2>&1 && { echo "FAIL: a .contention file was left behind"; fails=$((fails + 1)); }
+sleep 1
+run 1 "QUIET_GATE=1 with a THERMAL_STATE_CMD that prints no state: refuses" QUIET_GATE=1 THERMAL_STATE_CMD=/nonexistent/mm_thermal_state
+grep -q "does not print a thermal state" <<<"$LAST_OUT" || { echo "FAIL: a broken THERMAL_STATE_CMD is not reported"; fails=$((fails + 1)); }
+sleep 1
+run 0 "ALLOW_CONTENDED=1: a run still contended is kept, marked and merged" RUNS=1 MAX_ATTEMPTS=1 WATCH_LIMIT=-1 STUB_SLEEP=9 ALLOW_CONTENDED=1
+latest="$(ls -d "$tmp/repo/results/raw/"* | tail -1)"
+grep -q "WARNING: kernels run 1 still contended after 1 attempts" <<<"$LAST_OUT" || { echo "FAIL: no warning for a kept contended run"; fails=$((fails + 1)); }
+grep -q '"kept_contended":true' "$latest/kernels.run1.out" || { echo "FAIL: the kept run is not marked"; fails=$((fails + 1)); }
+grep -q '"kept_contended":\["' "$tmp/repo/results/kernels.jsonl" || { echo "FAIL: the merge does not list the kept run"; fails=$((fails + 1)); }
+sleep 1
+BENCHES=model
+run 0 "model: one process per format, order rotated between runs"
+BENCHES=kernels
+latest="$(ls -d "$tmp/repo/results/raw/"* | tail -1)"
+for d in bf16 q8_0 f32; do
+  for r in 1 2 3; do
+    grep -q "\"m.$d\"" "$latest/model.$d.run$r.out" 2>/dev/null || { echo "FAIL: no model.$d.run$r.out with --dtype $d"; fails=$((fails + 1)); }
+  done
+done
+order() { grep -o '"unit":"model\.[a-z0-9_]*"' "$latest/model.run$1.out" | sed 's/.*model\.//; s/"//' | tr '\n' ' '; }
+[[ "$(order 1)" == "bf16 q8_0 f32 " && "$(order 2)" == "q8_0 f32 bf16 " && "$(order 3)" == "f32 bf16 q8_0 " ]] ||
+  { echo "FAIL: model formats not rotated: '$(order 1)' '$(order 2)' '$(order 3)'"; fails=$((fails + 1)); }
+[[ $(grep -c '^BENCH' "$tmp/repo/results/model.jsonl") -eq 3 ]] || { echo "FAIL: results/model.jsonl does not hold the 3 formats"; fails=$((fails + 1)); }
 
 echo "dirty" >"$tmp/minillm/untracked"
 run 1 "minillm has an untracked file: refuses"
