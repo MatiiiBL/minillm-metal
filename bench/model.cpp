@@ -4,7 +4,12 @@
 //
 // Method (see docs/benchmarks.md):
 //   * Prefill: one forward() over an n-token prompt from an empty cache.
-//     tok/s = n / wall time of the call.
+//     tok/s = n / wall time of the call. Each timed call follows an untimed
+//     one of the same work: interleaving (below) leaves the GPU idle, and
+//     clocked down, for the whole of each CPU sample, and a 10-70 ms GPU pass
+//     would otherwise be timed partly at its idle clock (measured: 20-25%
+//     fewer tok/s at n = 128-512 than back-to-back GPU passes). The CPU gets
+//     the same untimed pass, so both engines are timed warm.
 //   * Decode: after a prefill of `ctx` tokens, 32 greedy one-token steps.
 //     tok/s = steps / wall time of the steps (argmax included, as in real
 //     generation). Batched GPU decode runs B sequences per forward_batch()
@@ -19,7 +24,7 @@
 //     reported alongside.
 //   * CPU and GPU samples are interleaved (CPU, GPU, CPU, GPU, ...) so slow
 //     drift, such as this fanless machine heating up, hits both alike.
-//     Median of --samples samples (default 5), with min and max. --no-cpu
+//     Median of --samples samples (default 7), with min and max. --no-cpu
 //     skips the CPU engine, for interleaved A/B runs of GPU variants.
 
 #include <algorithm>
@@ -57,7 +62,7 @@ using Clock = std::chrono::steady_clock;
 struct Options {
   std::filesystem::path model_dir = MM_MODELS_DIR "/SmolLM2-135M";
   std::string filter;
-  int samples = 5;
+  int samples = 7;
   int decode_steps = 32;
   bool cpu = true;
 };
@@ -116,12 +121,16 @@ std::vector<std::int32_t> prompt(std::int64_t n, std::int32_t vocab, std::uint32
 
 double cpu_prefill(Model& m, const std::vector<std::int32_t>& ids) {
   m.reset();
+  m.forward(ids, 0);  // untimed: the same work, so the timed pass runs warm
+  m.reset();
   const auto t0 = Clock::now();
   m.forward(ids, 0);
   return seconds_since(t0);
 }
 
 double gpu_prefill(GpuModel& g, const std::vector<std::int32_t>& ids, double* gpu_sec) {
+  g.reset();
+  g.forward(ids, 0);  // untimed: brings the GPU to its working clock
   g.reset();
   const auto t0 = Clock::now();
   g.forward(ids, 0);

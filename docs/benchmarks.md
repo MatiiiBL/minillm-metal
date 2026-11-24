@@ -199,7 +199,8 @@ checks, with stub binaries; neither builds or times anything.
 minillm's CPU engine (`minillm::Model`, its default threading) against
 `GpuModel` (fast kernels), BF16, Q8_0 and F32 weights:
 
-- prefill: one `forward()` over an n-token prompt, n = 16 to 512;
+- prefill: one `forward()` over an n-token prompt, n = 16 to 512, each
+  timed call right after an untimed one of the same work;
 - decode: 32 greedy steps after a prefill of 16, 128 or 512 tokens;
 - batched decode: B = 2 to 32 sequences at context 128. minillm has no
   batched API, so the CPU at batch B is B `Model`s stepped round-robin; its
@@ -207,7 +208,17 @@ minillm's CPU engine (`minillm::Model`, its default threading) against
 
 Wall clock for both, including for the GPU recording, submitting and waiting
 on the command buffer; the GPU's execution time is reported next to it. CPU
-and GPU samples alternate so drift (heat) hits both. Median of 5.
+and GPU samples alternate so drift (heat) hits both. Median of 7.
+
+The untimed prefill pass is there because of that alternation: during each
+CPU sample (0.1-0.4 s) the GPU sits idle and clocks down, and a 10-70 ms
+GPU prefill timed straight after it runs partly at the idle clock. In the
+first full run (results/raw/20261124T025526Z, without the untimed pass) GPU
+prefill was 20-25% slower at n = 128-512 than in back-to-back GPU-only runs
+of the same binary, with spreads up to 1.6x and one-forward-pass sums of the
+kernel times at 0.70-0.90 of the measured pass. Decode needs no such pass:
+its timed steps follow a prefill on the same engine. The CPU gets the same
+untimed pass, so both engines are timed warm.
 
 ## Tuning overrides
 
