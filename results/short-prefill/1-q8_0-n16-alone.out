@@ -1,0 +1,7 @@
+META {"program":"mm_bench_model","machine":"Mac16,12","cpu":"Apple M4","perf_cores":4,"eff_cores":6,"memory_gib":16,"macos":"27.0.1","gpu":"Apple M4","gpu_cores":10,"commit":"bcf06ad6d4e29fe18d4615ddb4314d0874491fcb","dirty":false,"minillm_commit":"bb175958c4718f47f9609d5fa4c933b3a26eb255","minillm_dirty":false,"build_type":"Release","compiler":"AppleClang-21.0.0.21000099","thermal_state":"nominal"}
+BENCH {"name":"model.prefill.q8_0.n16","value":1655.91,"unit":"tok/s","samples":7,"min":1647.54,"max":1682.2,"engine":"cpu","dtype":"q8_0","tokens":16,"threads":10,"thermal_state":"nominal"}
+model.prefill.q8_0.n16               cpu  q8_0      1655.9 tok/s  [   1647.5,    1682.2]
+BENCH {"name":"model.prefill.q8_0.n16","value":2335.26,"unit":"tok/s","samples":7,"min":2082.79,"max":2390.44,"engine":"gpu","dtype":"q8_0","tokens":16,"gpu_exec_ms":6.429875,"dispatches":304,"thermal_state":"nominal"}
+model.prefill.q8_0.n16               gpu  q8_0      2335.3 tok/s  [   2082.8,    2390.4]
+META {"program":"mm_bench_model","thermal_state_end":"nominal","throttled":false,"cpu_threads":10,"kernel_library_compile_ms":1.5,"dtypes":"q8_0","tuning":{"matvec_max_m":0,"matvec_simdgroups":0,"mma_tile":0,"attention_simdgroups":0,"attention_splits":0,"attention_vblock":0,"attention_rows":0,"attention_mma":0}}
+mm_bench_model: thermal state at end: nominal

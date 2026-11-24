@@ -68,7 +68,7 @@ and the CPU baseline lost 5-45% of its tok/s
 
 **Heat: why each weight format gets its own process.** This MacBook Air is
 fanless, and a few minutes of sustained load slow minillm's CPU engine far
-more than they slow the GPU. Until commit `ced6f62` the model benchmark ran
+more than they slow the GPU. Up to commit `ced6f62` the model benchmark ran
 all three formats in one 4-minute process, always BF16, then Q8_0, then F32,
 and every such process ended in thermal state `fair`. An independent
 reproduction found the CPU's Q8_0 and F32 rows 8-78% faster when each format

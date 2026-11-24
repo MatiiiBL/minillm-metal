@@ -1,0 +1,43 @@
+META {"program":"mm_bench_model","machine":"Mac16,12","cpu":"Apple M4","perf_cores":4,"eff_cores":6,"memory_gib":16,"macos":"27.0.1","gpu":"Apple M4","gpu_cores":10,"commit":"bcf06ad6d4e29fe18d4615ddb4314d0874491fcb","dirty":false,"minillm_commit":"bb175958c4718f47f9609d5fa4c933b3a26eb255","minillm_dirty":false,"build_type":"Release","compiler":"AppleClang-21.0.0.21000099","thermal_state":"nominal"}
+BENCH {"name":"model.prefill.bf16.n16","value":1826.36,"unit":"tok/s","samples":7,"min":1617.09,"max":1852.58,"engine":"cpu","dtype":"bf16","tokens":16,"threads":10,"thermal_state":"nominal"}
+model.prefill.bf16.n16               cpu  bf16      1826.4 tok/s  [   1617.1,    1852.6]
+BENCH {"name":"model.prefill.bf16.n16","value":1926.45,"unit":"tok/s","samples":7,"min":1724.85,"max":1997.15,"engine":"gpu","dtype":"bf16","tokens":16,"gpu_exec_ms":7.914708,"dispatches":304,"thermal_state":"nominal"}
+model.prefill.bf16.n16               gpu  bf16      1926.5 tok/s  [   1724.9,    1997.1]
+BENCH {"name":"model.prefill.bf16.n64","value":2418.83,"unit":"tok/s","samples":7,"min":2384.95,"max":2444.36,"engine":"cpu","dtype":"bf16","tokens":64,"threads":10,"thermal_state":"nominal"}
+model.prefill.bf16.n64               cpu  bf16      2418.8 tok/s  [   2384.9,    2444.4]
+BENCH {"name":"model.prefill.bf16.n64","value":5415.11,"unit":"tok/s","samples":7,"min":5193.14,"max":5811.47,"engine":"gpu","dtype":"bf16","tokens":64,"gpu_exec_ms":11.143542,"dispatches":304,"thermal_state":"nominal"}
+model.prefill.bf16.n64               gpu  bf16      5415.1 tok/s  [   5193.1,    5811.5]
+BENCH {"name":"model.prefill.bf16.n128","value":2606.46,"unit":"tok/s","samples":7,"min":2565.2,"max":2651.75,"engine":"cpu","dtype":"bf16","tokens":128,"threads":10,"thermal_state":"nominal"}
+model.prefill.bf16.n128              cpu  bf16      2606.5 tok/s  [   2565.2,    2651.8]
+BENCH {"name":"model.prefill.bf16.n128","value":7172.71,"unit":"tok/s","samples":7,"min":6987.39,"max":7229.03,"engine":"gpu","dtype":"bf16","tokens":128,"gpu_exec_ms":17.447042,"dispatches":304,"thermal_state":"nominal"}
+model.prefill.bf16.n128              gpu  bf16      7172.7 tok/s  [   6987.4,    7229.0]
+BENCH {"name":"model.prefill.bf16.n256","value":2572.24,"unit":"tok/s","samples":7,"min":2544.87,"max":2591.56,"engine":"cpu","dtype":"bf16","tokens":256,"threads":10,"thermal_state":"nominal"}
+model.prefill.bf16.n256              cpu  bf16      2572.2 tok/s  [   2544.9,    2591.6]
+BENCH {"name":"model.prefill.bf16.n256","value":8055.89,"unit":"tok/s","samples":7,"min":8044.89,"max":8106.61,"engine":"gpu","dtype":"bf16","tokens":256,"gpu_exec_ms":31.294042,"dispatches":304,"thermal_state":"nominal"}
+model.prefill.bf16.n256              gpu  bf16      8055.9 tok/s  [   8044.9,    8106.6]
+BENCH {"name":"model.prefill.bf16.n512","value":2481.45,"unit":"tok/s","samples":7,"min":2454.32,"max":2509.18,"engine":"cpu","dtype":"bf16","tokens":512,"threads":10,"thermal_state":"nominal"}
+model.prefill.bf16.n512              cpu  bf16      2481.5 tok/s  [   2454.3,    2509.2]
+BENCH {"name":"model.prefill.bf16.n512","value":8605.3,"unit":"tok/s","samples":7,"min":8603.25,"max":8712.93,"engine":"gpu","dtype":"bf16","tokens":512,"gpu_exec_ms":59.014875,"dispatches":304,"thermal_state":"nominal"}
+model.prefill.bf16.n512              gpu  bf16      8605.3 tok/s  [   8603.2,    8712.9]
+BENCH {"name":"model.prefill.q8_0.n16","value":1658.52,"unit":"tok/s","samples":7,"min":1610.38,"max":1680.87,"engine":"cpu","dtype":"q8_0","tokens":16,"threads":10,"thermal_state":"nominal"}
+model.prefill.q8_0.n16               cpu  q8_0      1658.5 tok/s  [   1610.4,    1680.9]
+BENCH {"name":"model.prefill.q8_0.n16","value":2225.67,"unit":"tok/s","samples":7,"min":2182.08,"max":2268.57,"engine":"gpu","dtype":"q8_0","tokens":16,"gpu_exec_ms":6.529375,"dispatches":304,"thermal_state":"nominal"}
+model.prefill.q8_0.n16               gpu  q8_0      2225.7 tok/s  [   2182.1,    2268.6]
+BENCH {"name":"model.prefill.q8_0.n64","value":2131.82,"unit":"tok/s","samples":7,"min":2063.25,"max":2145.86,"engine":"cpu","dtype":"q8_0","tokens":64,"threads":10,"thermal_state":"nominal"}
+model.prefill.q8_0.n64               cpu  q8_0      2131.8 tok/s  [   2063.3,    2145.9]
+BENCH {"name":"model.prefill.q8_0.n64","value":6309.74,"unit":"tok/s","samples":7,"min":6102.77,"max":6435.88,"engine":"gpu","dtype":"q8_0","tokens":64,"gpu_exec_ms":9.399000,"dispatches":304,"thermal_state":"nominal"}
+model.prefill.q8_0.n64               gpu  q8_0      6309.7 tok/s  [   6102.8,    6435.9]
+BENCH {"name":"model.prefill.q8_0.n128","value":2192.87,"unit":"tok/s","samples":7,"min":2170.09,"max":2199.21,"engine":"cpu","dtype":"q8_0","tokens":128,"threads":10,"thermal_state":"nominal"}
+model.prefill.q8_0.n128              cpu  q8_0      2192.9 tok/s  [   2170.1,    2199.2]
+BENCH {"name":"model.prefill.q8_0.n128","value":7620.24,"unit":"tok/s","samples":7,"min":7583.89,"max":7739.05,"engine":"gpu","dtype":"q8_0","tokens":128,"gpu_exec_ms":16.350625,"dispatches":304,"thermal_state":"nominal"}
+model.prefill.q8_0.n128              gpu  q8_0      7620.2 tok/s  [   7583.9,    7739.0]
+BENCH {"name":"model.prefill.q8_0.n256","value":2329.19,"unit":"tok/s","samples":7,"min":2310.97,"max":2330.02,"engine":"cpu","dtype":"q8_0","tokens":256,"threads":10,"thermal_state":"nominal"}
+model.prefill.q8_0.n256              cpu  q8_0      2329.2 tok/s  [   2311.0,    2330.0]
+BENCH {"name":"model.prefill.q8_0.n256","value":8471.9,"unit":"tok/s","samples":7,"min":8427.79,"max":8557.15,"engine":"gpu","dtype":"q8_0","tokens":256,"gpu_exec_ms":29.779500,"dispatches":304,"thermal_state":"nominal"}
+model.prefill.q8_0.n256              gpu  q8_0      8471.9 tok/s  [   8427.8,    8557.2]
+BENCH {"name":"model.prefill.q8_0.n512","value":2277.22,"unit":"tok/s","samples":7,"min":2040.28,"max":2289.86,"engine":"cpu","dtype":"q8_0","tokens":512,"threads":10,"thermal_state":"nominal"}
+model.prefill.q8_0.n512              cpu  q8_0      2277.2 tok/s  [   2040.3,    2289.9]
+BENCH {"name":"model.prefill.q8_0.n512","value":8862.18,"unit":"tok/s","samples":7,"min":8814.81,"max":8890.11,"engine":"gpu","dtype":"q8_0","tokens":512,"gpu_exec_ms":57.299875,"dispatches":304,"thermal_state":"nominal"}
+model.prefill.q8_0.n512              gpu  q8_0      8862.2 tok/s  [   8814.8,    8890.1]
+META {"program":"mm_bench_model","thermal_state_end":"nominal","throttled":false,"cpu_threads":10,"kernel_library_compile_ms":1.5,"dtypes":"bf16,q8_0","tuning":{"matvec_max_m":0,"matvec_simdgroups":0,"mma_tile":0,"attention_simdgroups":0,"attention_splits":0,"attention_vblock":0,"attention_rows":0,"attention_mma":0}}
+mm_bench_model: thermal state at end: nominal

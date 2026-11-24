@@ -205,8 +205,8 @@ def plot(points, bw, fma, mma, theme, path, meta):
     # Selective direct labels: the extremes of each family.
     for p in points:
         if p.get("label"):
-            ax.annotate(p["label"], (p["ai"], p["gflops"]), xytext=(6, -3), textcoords="offset points",
-                        fontsize=7.5, color=t["ink"], zorder=4, path_effects=halo)
+            ax.annotate(p["label"], (p["ai"], p["gflops"]), xytext=(6, p.get("label_dy", -3)), textcoords="offset points",
+                        fontsize=7.5, color=t["ink"], zorder=6, path_effects=halo)
 
     ax.set_xlabel("arithmetic intensity (FLOP / byte, algorithmic)", color=t["ink2"], fontsize=9.5)
     ax.set_ylabel("achieved GFLOP/s", color=t["ink2"], fontsize=9.5)
@@ -283,8 +283,9 @@ def main():
     for key, _, _ in FAMILIES:
         fam = [p for p in plotted if p["family"] == key and p["row"]["dtype"] in ("bf16", "f32")]
         if fam:
-            for p in (max(fam, key=lambda q: q["share"]), min(fam, key=lambda q: q["share"])):
+            for p, dy in ((max(fam, key=lambda q: q["share"]), 4), (min(fam, key=lambda q: q["share"]), -10)):
                 p["label"] = f"{short(p['row'])} ({100 * p['share']:.0f}%)"
+                p["label_dy"] = dy  # best above its point, worst below, so labels of two families part
 
     os.makedirs(args.out_dir, exist_ok=True)
     if plotted:
