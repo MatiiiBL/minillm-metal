@@ -17,7 +17,10 @@ them) and the checkpoint's config.json, and writes results/summary.md:
   * if results/kernels.jsonl is there, a cross-check: one forward pass
     rebuilt from mm_bench_kernels' per-call times (each op GpuModel
     dispatches, times how often it dispatches it) against the GPU execution
-    time mm_bench_model measured for that pass.
+    time mm_bench_model measured for that pass;
+  * and, from the same per-call times, where one batch-1 decode step's time
+    goes on each engine: the DRAM-roof minimum, the sum of the kernels (GPU)
+    or of minillm::ops calls (CPU), the GPU's execution time, and wall clock.
 
 Those two derived columns are algorithmic, like the kernel roofline: minimum
 bytes (each weight read once per step) and 2 FLOPs per multiply-add.
@@ -219,7 +222,23 @@ def main():
     if os.path.exists(k_path):
         k_rows, _ = read_jsonl(k_path)
         kt = {r["name"]: r["value"] for r in k_rows if r.get("impl") == "fast"}
+        kc = {r["name"]: r["value"] for r in k_rows if r.get("impl") == "cpu"}
         L = model.layers
+
+        def pass_parts(times, impl, regime, m, attn, dtype):
+            """The per-layer ops and the tail of one pass, µs per call, from
+            mm_bench_kernels rows of one implementation; None if any is missing."""
+            def t(op, dt=dtype):
+                return times.get(f"kernel.{regime}.{op}.m{m}.{dt}.{impl}")
+            parts = {"rmsnorm": t("rmsnorm", dt="f32"), "qkv": t("qkv"), "rope_store_kv": t("rope_store_kv", dt="f32"),
+                     "attention": times.get(f"kernel.{attn}.f32.{impl}"), "o_proj": t("o_proj"), "swiglu": t("swiglu"),
+                     "down_proj": t("down_proj")}
+            tail = {"embedding": t("embedding"), "final rmsnorm": times.get(f"kernel.decode.rmsnorm.m1.f32.{impl}"),
+                    "lm_head": times.get(f"kernel.decode.lm_head.m1.{dtype}.{impl}")}
+            if None in parts.values() or None in tail.values():
+                return None
+            layer = 2 * parts["rmsnorm"] + sum(v for k2, v in parts.items() if k2 != "rmsnorm")
+            return parts, tail, layer, (L * layer + sum(tail.values())) / 1e3
         lines += ["## One forward pass, kernel by kernel", "",
                   "Each op `GpuModel::forward_batch` dispatches, at `mm_bench_kernels`' median time per call "
                   "(cold: weights and activations from DRAM), times the number of dispatches, against the GPU "
@@ -237,23 +256,39 @@ def main():
                      "gpu_exec_ms"),
                     ("prefill, n = 512", "prefill", 512, "prefill.attention.ctx512.n512", f"model.prefill.{dtype}.n512",
                      "gpu_exec_ms")):
-                def t(op, mm=m, dt=dtype, reg=regime):
-                    return kt.get(f"kernel.{reg}.{op}.m{mm}.{dt}.fast")
-                parts = {"rmsnorm": t("rmsnorm", dt="f32"), "qkv": t("qkv"), "rope_store_kv": t("rope_store_kv", dt="f32"),
-                         "attention": kt.get(f"kernel.{attn}.f32.fast"), "o_proj": t("o_proj"), "swiglu": t("swiglu"),
-                         "down_proj": t("down_proj")}
-                tail = {"embedding": t("embedding"), "final rmsnorm": kt.get("kernel.decode.rmsnorm.m1.f32.fast"),
-                        "lm_head": kt.get(f"kernel.decode.lm_head.m1.{dtype}.fast")}
+                got = pass_parts(kt, "fast", regime, m, attn, dtype)
                 g = by.get((model_row, "gpu"))
-                if None in parts.values() or None in tail.values() or g is None:
+                if got is None or g is None:
                     continue
-                layer = 2 * parts["rmsnorm"] + sum(v for k2, v in parts.items() if k2 != "rmsnorm")
-                total_ms = (L * layer + sum(tail.values())) / 1e3
+                parts, tail, layer, total_ms = got
                 per = ", ".join(f"{parts[k2]:.1f}" for k2 in ("rmsnorm", "qkv", "rope_store_kv", "attention", "o_proj",
                                                               "swiglu", "down_proj"))
                 tl = " + ".join(f"{v:.1f}" for v in tail.values())
                 lines.append(f"| {label} | {dtype} | {per} (layer {layer:.1f}) | {tl} | {total_ms:.2f} | "
                              f"{g[field]:.2f} | {total_ms / g[field]:.2f} |")
+        lines.append("")
+
+        # ---- one decode step, where the time goes ---------------------------
+        lines += ["## One decode step (context 128, batch 1), where the time goes", "",
+                  "Milliseconds per step. Roof: the step's algorithmic bytes (weights once, the K/V rows attended "
+                  "to, one embedding row) at the measured DRAM read ceiling, the fastest any engine on this memory "
+                  "could go. Op sum: the pass rebuilt from `mm_bench_kernels` as above, from its `fast` rows (GPU) "
+                  "or its `cpu` rows (`minillm::ops`, which run each op as that row's `cpu_ops` field says, not "
+                  "exactly as `minillm::Model` sequences them). GPU exec: the command buffer's GPU time. Wall: "
+                  "1 / tok/s, as `mm_bench_model` measured it; for the GPU it adds recording, commit, the wait and "
+                  "reading the token back.", "",
+                  "| dtype | roof | GPU op sum | GPU exec | GPU wall | CPU op sum | CPU wall | GPU / CPU (wall) |",
+                  "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
+        for dtype in ("bf16", "q8_0", "f32"):
+            gs = pass_parts(kt, "fast", "decode", 1, "decode.attention.ctx128.n1", dtype)
+            cs = pass_parts(kc, "cpu", "decode", 1, "decode.attention.ctx128.n1", dtype)
+            c, g = pair(f"model.decode.{dtype}.ctx128.b1")
+            if gs is None or cs is None or c is None or g is None:
+                continue
+            steps = g["tokens"]
+            roof_ms = model.decode_bytes(dtype, 1, 128 + (steps + 1) / 2.0) / bw / 1e6
+            lines.append(f"| {dtype} | {roof_ms:.2f} | {gs[3]:.2f} | {g['gpu_exec_ms_per_step']:.2f} | "
+                         f"{1e3 / g['value']:.2f} | {cs[3]:.2f} | {1e3 / c['value']:.2f} | {g['value'] / c['value']:.2f}x |")
         lines.append("")
 
     lines += ["GPU GB/s and TFLOP/s use wall-clock tok/s for decode (what a user sees: recording, commit and wait "
