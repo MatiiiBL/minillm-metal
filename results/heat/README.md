@@ -23,4 +23,8 @@ was shortened to `models/SmolLM2-135M`; nothing else was edited.
 The point of the comparison: three fresh processes in a row reproduce the
 old single-process numbers (F32 CPU prefill at 512 tokens: 1,295 tok/s in a
 row, 1,319 quoted, 2,194 alone; minillm_bench 2,191), so the cause is the
-machine's temperature, not the process.
+machine's temperature, not the process. That is shown for F32. The Q8_0
+process in `three-in-a-row/` was contended (3 watcher samples, which the
+run script now treats as contended and repeats), and `after-bf16/` ran F32
+only, so for Q8_0 heat is the likely cause of the slow rows but not
+separately shown.

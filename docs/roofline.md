@@ -30,7 +30,7 @@ commits, thermal state, what the contention watcher saw) is in
 | GPU fp32 FMA (`ceiling.gpu.fma_f32`) | 3.54 TFLOP/s | 3.543–3.545 |
 | GPU fp32 SIMD-group MMA (`ceiling.gpu.mma_f32`) | 3.64 TFLOP/s | 3.640–3.641 |
 | ridge point (MMA ceiling / DRAM read) | 31.8 FLOP/byte | |
-| empty dispatch, back to back in one encoder | 0.74 µs | 0.68–0.75 |
+| empty dispatch, back to back in one encoder | 0.74 µs | 0.68–0.74 |
 | record + commit + wait, one-dispatch command buffer | 163 µs | 162–182 |
 | CPU read, 10 threads (`ceiling.cpu.read_bw`) | 115.9 GB/s | 115.6–116.2 |
 | CPU read, 4 threads | 73.4 GB/s | 73.4–73.4 |
@@ -38,20 +38,22 @@ commits, thermal state, what the contention watcher saw) is in
 Three things in this table shape everything below.
 
 1. **The CPU and the GPU share one memory.** Ten CPU threads read it at
-   115.9 GB/s, the GPU at 114.4 (1.3% less), so on the hardware anything
+   115.9 GB/s, the GPU at 114.4 (the CPU 1.3% higher), so on the hardware anything
    bound by DRAM bandwidth has the same roof on both engines. minillm,
-   though, runs every decode call below 2^20 multiply-adds (every per-layer
-   matvec of SmolLM2) on at most its 4 performance-core threads, measured
-   here at 73.4 GB/s with 4 threads, and only the LM head and prefill on
-   all 10: its own tuning found decode slower on every core
+   though, runs every call below 2^20 multiply-adds (every per-layer matvec
+   of SmolLM2's decode) and every call without a work size (norms, RoPE,
+   elementwise ops) on at most its 4 performance-core threads, measured here
+   at 73.4 GB/s with 4 threads, and only the LM head and prefill's larger
+   calls (its matmuls; its attention at 512 tokens, not at 16) on all 10:
+   its own tuning found decode slower on every core
    (`src/runtime/thread_pool.cpp` in minillm).
 2. **The MMA ceiling is only 3% above the FMA ceiling.** On this GPU, fp32
    `simdgroup_multiply_accumulate` peaks at the same throughput as plain
    FMAs. What MMA buys a kernel is data reuse in registers (an 8x8 fragment
    is shared by a SIMD-group), not extra FLOPs.
 3. **Every dispatch has a fixed cost.** The empty dispatch takes 0.74 µs, and
-   a real kernel adds memory latency at its start and its last
-   threadgroups' tail at its end. A decode step at context 128 dispatches
+   a real kernel most likely adds memory latency at its start and its last
+   threadgroups' tail at its end (not timed separately). A decode step at context 128 dispatches
    274 kernels (244 at context 16, where attention needs no split-K
    combine).
 
@@ -60,7 +62,8 @@ The read bandwidth against working-set size (`bw.gpu.read.*` in
 256 KB to 2 MB, ~145 GB/s at 4–8 MB, and DRAM's 112–114 GB/s from 16 MB on.
 The whole model (269 MB in BF16) is far past the caches. One BF16 layer
 (7.1 MB) would fit the ~145 GB/s level on its own, but the forward pass
-reads it again only after the other 29 layers' 262 MB, so it reads it cold;
+reads it again only after the rest of the model's 262 MB (the other 29
+layers' 205 MB and the 56.6 MB LM head), so it reads it cold;
 the kernel benchmark rotates every case through at least 192 MB to time it
 cold too.
 
@@ -68,7 +71,7 @@ cold too.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="roofline-dark.png">
-  <img alt="Roofline: achieved GFLOP/s against arithmetic intensity for 153 GPU kernel measurements. Decode matvecs sit near the DRAM slope at 0.5-2 FLOP/byte (batched ones up to 14); prefill MMA matmuls at 38-293 FLOP/byte reach 1.3-2.3 TFLOP/s, about 2 TFLOP/s at 512 tokens; MMA attention reaches 1.9 TFLOP/s only at 512 tokens; all under the 3.64 TFLOP/s MMA ceiling; small decode ops (rmsnorm, rope) sit far below the slope." src="roofline.png">
+  <img alt="Roofline: achieved GFLOP/s against arithmetic intensity for 153 GPU kernel measurements. Decode matvecs sit near the DRAM slope at 0.5-2 FLOP/byte (batched ones up to 14); prefill MMA matmuls at 38-293 FLOP/byte reach 1.3-2.3 TFLOP/s, about 2 TFLOP/s at 512 tokens; MMA attention reaches 1.9 TFLOP/s only in the 512-token prefill and the 128-token chunk at context 2048; all under the 3.64 TFLOP/s MMA ceiling; small decode ops (rmsnorm, rope) sit far below the slope." src="roofline.png">
 </picture>
 
 Each point is one `fast` row of `mm_bench_kernels`: one op at one shape
@@ -80,8 +83,8 @@ BF16 or F32 point of each family. The full table, with every point's share
 of its own roof, each run's share, and the spread of its three runs, is
 `results/roofline.md`; the 24 embedding rows have no FLOPs and are only in
 the table. 54 of the 177 rows have run medians more than 1.15x apart (‡ in
-that table): something fixed when a case's memory is allocated sets its
-speed for the whole process (docs/benchmarks.md, "Three runs, merged"), so
+that table): something fixed when a case starts (where its memory lands,
+most likely) sets its speed for the whole case (docs/benchmarks.md, "Three runs, merged"), so
 for those rows the median of three is the number, and the shares below give
 the per-run range where it matters.
 
@@ -109,13 +112,16 @@ least-squares fit of each format's five decode matvec times against their
 bytes gives a fixed 2.2–3.2 µs plus the bytes at 106–111 GB/s, 92–97% of
 the measured ceiling (from the medians or from each row's fastest run; the
 intercept moves with the scatter of the small kernels, BF16 `qkv` measuring
-12.2, 15.1 and 19.1 µs in the three runs). The fixed part is the dispatch
-gap plus memory latency before the first bytes arrive and the tail of the
-last threadgroups. The LM head reads 56.6 MB in 527 µs and hides it;
-`o_proj`'s 0.66 MB would take 5.9 µs at the roof and takes 9.2. A Q8_0
+12.2, 15.1 and 19.1 µs in the three runs). Of the fixed part, 0.74 µs is
+the measured empty-dispatch gap; the rest is most likely memory latency
+before the first bytes arrive and the tail of the last threadgroups, which
+were not timed separately. The LM head reads 56.6 MB in 527 µs and hides
+it; `o_proj`'s 0.66 MB would take 5.8 µs at the roof and takes 9.2. A Q8_0
 weight has about half a BF16 weight's bytes, so the same fixed cost is a
-bigger share, which is why the Q8_0 projections sit lower than their BF16
-counterparts while the Q8_0 LM head, large enough, reaches 96%. (A Q8_0
+bigger share, which is why Q8_0's `swiglu`, `down_proj` and `o_proj` sit
+7–10 points below their BF16 counterparts (`qkv`'s BF16 runs scatter
+51–80%, too wide to compare) while the Q8_0 LM head, large enough, reaches
+96%. (A Q8_0
 layout with aligned quants was built and measured; it did not move these
 numbers: docs/kernels.md, "A Q8_0 layout that did not pay".)
 
@@ -148,7 +154,7 @@ Reading the BF16 row:
 - **The GPU's kernels are faster than the CPU's ops**: 3.38 ms against
   3.91 ms for the same work, 14% less.
 - **Then the GPU pays twice for being a separate device.** First, the
-  command buffer's own gaps: 3.53 ms of execution, 0.15 ms more than its
+  command buffer's own gaps: 3.53 ms of execution, 0.16 ms more than its
   kernels' sum. Second, 0.40 ms per token on the host: recording 274
   dispatches, committing, waiting (163 µs even for an empty buffer), and
   reading the logits back for the argmax. The CPU engine pays none of
@@ -215,7 +221,10 @@ MMA tiles, three-quarters empty at m = 8 (40% and 60%). From B = 16,
 call at m = 16 or 32 is one row of 32x32 tiles: 18 threadgroups for 10
 cores, each walking all of k alone. `batch.o_proj.m16.bf16` runs at 20% of
 its roof and `batch.down_proj.m32.bf16` at 18%. Splitting k across
-threadgroups is the fix; it is not done (docs/kernels.md, "matvec or MMA").
+threadgroups would give these calls more threadgroups, but it is neither
+built nor measured (docs/kernels.md, "matvec or MMA"); the same 32x32 BF16
+tiles with 1,536 threadgroups (`batch.lm_head.m16.bf16`) reach only 60% of
+their roof, so occupancy alone may not close the gap.
 
 ## Prefill is compute-bound
 
@@ -276,8 +285,9 @@ format its weights are in.
 0.92x for Q8_0 in the quoted run. Both engines are reading the same
 weights from the same memory, and the GPU's small-m matmuls are
 under-occupied. \* The GPU's 16- and 64-token passes, 7–12 ms of work, are
-bimodal from sample to sample (Q8_0 at n = 16: 1,434–2,299 tok/s within
-one run), so their medians move between processes: three later processes
+bimodal from sample to sample (Q8_0 at n = 16: 1,487–2,294 tok/s within
+one process, results/short-prefill/, and 1,434–2,299 over the quoted run's
+three), so their medians move between processes: three later processes
 on the same build measured Q8_0 at n = 16 at 1.34–1.41x the CPU, and two
 at n = 64 at 2.2x and 3.0x (results/short-prefill/). Read the
 short-prefill ratios as "about even" (n = 16) and "about 2–3x" (n = 64).
@@ -286,7 +296,9 @@ percent.
 
 ## Does the sum of the kernels explain the pass?
 
-For batch-1 decode and prefill, yes, within 7%. `results/summary.md`, "One
+For batch-1 decode and prefill, yes: the GPU's kernel sums come within 7%
+of its execution time, and the CPU engine's wall time within 10% of its op
+sums. `results/summary.md`, "One
 forward pass, kernel by kernel", rebuilds each pass from the kernels' cold
 per-call times, for the GPU (`fast` rows against the command buffer's
 execution time) and for the CPU (`minillm::ops` rows against
@@ -309,8 +321,10 @@ execution and 17.87 ms of wall time). A likely cause is that in the model a
 layer's activations are still in cache when the next kernel reads them,
 while the benchmark makes every call cold; that is untested. The CPU engine
 is within 10% of its ops everywhere. (Under the old single-process harness
-its Q8_0 and F32 passes took 1.2–1.7x their op sums, which is how the heat
-bias was caught: results/superseded/README.md.) This check is not made for
+its Q8_0 prefills and its F32 passes took 1.19–1.69x their op sums; Q8_0
+decode, slowed as well, took 0.98x, because its op sum was 17% higher than
+now, 2.85 ms against 2.43. The heat bias itself was found by an independent
+reproduction: results/superseded/README.md.) This check is not made for
 batched decode: the batched kernel rows scatter too much between runs
 (`batch.swiglu.m4.bf16`: 61, 118 and 150 µs).
 
@@ -330,15 +344,19 @@ medians more than 1.15x apart. The model's own passes do not show it, and
 the kernel sums above, built from the medians, agree with them.
 
 Heat is the condition that matters most on this machine. A few minutes of
-sustained load slow minillm's CPU engine by up to ~40% while the GPU loses
-0–3% (docs/benchmarks.md, "Heat"; results/heat/). An earlier harness ran all
+sustained load slow minillm's CPU engine by up to ~50% (F32 prefill at 128
+tokens: 1,109 tok/s after BF16 and Q8_0, 2,258 alone) while the GPU loses
+0–3% in prefill and batch-1 decode; its Q8_0 decode at B = 32 lost 12–14%,
+about as much as the CPU there, in processes that also had background load
+(docs/benchmarks.md, "Heat"; results/heat/). An earlier harness ran all
 three formats in one 4-minute process and measured Q8_0 and F32 on a hot
 CPU: it reported batch-1 Q8_0 decode as a GPU win (1.06x; cool, 0.89x) and
 512-token prefill at 4.86x (Q8_0) and 6.23x (F32) instead of 3.85x and
 3.88x (results/superseded/20261124T035113Z). The numbers here are
 cool-machine numbers, the condition a short interactive job sees; on a
 workload that keeps the CPU busy for minutes, the CPU engine falls further
-behind the GPU than these ratios say.
+behind the GPU than these ratios say, except in batched decode at B = 32,
+where the GPU slowed about as much (Q8_0: 9.1x hot, 8.9x cool).
 
 ## Regenerating
 

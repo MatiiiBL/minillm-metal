@@ -10,8 +10,11 @@ raw files (`results/raw/`) are not.
 Every model benchmark here ran all three weight formats in one ~4-minute
 process, always BF16, then Q8_0, then F32, and every one of those processes
 ended in thermal state `fair`. On this fanless machine that measured the
-CPU engine's Q8_0 and F32 rows on a CPU slowed by heat, by up to ~40%,
-while its BF16 rows and the GPU were barely affected (docs/benchmarks.md,
+CPU engine's Q8_0 and F32 rows on a CPU slowed by heat, by up to ~50%
+(F32 prefill at 128 tokens: 1,117 tok/s merged in `20261124T050007Z/`,
+1,271 in `20261124T035113Z/`, 2,258 alone), while its BF16 rows and the
+GPU's prefill and batch-1 rows were barely affected (its Q8_0 decode at
+batch 32 lost about 12%, as much as the CPU there; docs/benchmarks.md,
 "Heat"; results/heat/). So none of their Q8_0 or F32 GPU/CPU ratios hold.
 The harness now runs one format per process from a cool machine.
 
@@ -35,25 +38,33 @@ The harness now runs one format per process from a cool machine.
   a contended one.
 - `20261124T035113Z/` — commit `ced6f62`, all three benchmarks, three runs
   merged: the numbers quoted until commit `bcf06ad`. An independent
-  reproduction found its CPU Q8_0 rows 8-28% and F32 rows 20-78% slower than
-  the same engine measured alone from a cool machine, and minillm's own
-  `minillm_bench` agreed with the lone runs; three fresh processes in a row
-  reproduced the slow numbers (results/heat/). It had made batch-1 Q8_0
+  reproduction measured the same engine alone from a cool machine 8-28%
+  faster than its CPU Q8_0 rows and 6-78% faster than its F32 rows (medians
+  of three lone runs), and minillm's own `minillm_bench` agreed with the
+  lone runs; three fresh processes in a row reproduced the slow numbers
+  (results/heat/; cleanly for F32, while the Q8_0 process of the three was
+  contended, so for Q8_0 heat is the likely but not separately shown
+  cause). It had made batch-1 Q8_0
   decode look like a GPU win (1.06x; measured cool, 0.89x) and inflated the
   Q8_0 and F32 prefill ratios (4.86x and 6.23x at 512 tokens; cool, 3.85x
   and 3.88x). Its model run 3 also stayed contended through all three
   attempts and was merged anyway, which the run script no longer allows.
-  Its BF16 rows, measured first in each process, agree with the quoted run
-  within a few percent.
+  Its BF16 rows, measured first in each process, agree with the current
+  results within a few percent.
 - `20261124T050007Z/` — commit `ced6f62`: the model
-  benchmark alone, three runs merged, repeated right after the quoted run
-  (`results/model.jsonl`, raw `20261124T035113Z`), whose run 3 had stayed
+  benchmark alone, three runs merged, repeated right after
+  `20261124T035113Z/` above (then the quoted run), whose run 3 had stayed
   contended through all three attempts (a Python daemon). All three runs
   of the repeat passed the watcher (at most 2 samples each). The GPU rows
-  agree with the quoted run (24 of 34 within 3%), and so does BF16 CPU
+  agree with `20261124T035113Z` (24 of 34 within 3%), and so does BF16 CPU
   decode at batch 1 (within 0.4%). The CPU's compute-bound rows do not:
   Q8_0 decode at context 128 measured 208-271 tok/s against 358-361 in the
-  `20261124T035113Z`'s runs 1 and 2, and 427 measured cool. It was taken
+  `20261124T035113Z`'s runs 1 and 2, and 428 measured cool. It was taken
   then as evidence that the CPU baseline moves between runs that both look
-  quiet. The heat bias above explains it as well: the same single-process
-  order, after an hour of benchmarking, and the watcher does not see heat.
+  quiet. Heat may explain it (the same single-process order, after an hour
+  of benchmarking, and the watcher does not see heat), but that was not
+  tested: runs 1 and 2 of `20261124T035113Z` had the same order and, like
+  these, started `nominal` and ended `fair`, and the hottest Q8_0 run in
+  results/heat/ still measured 353 tok/s. What took these runs below that
+  is not known; a process under the watcher's 25% threshold would not be
+  seen either.

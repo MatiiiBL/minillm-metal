@@ -45,9 +45,11 @@ threadgroups, and a narrow weight cannot fill the 10-core GPU with them.
 Measured at m = 8 with cold weights (`mm_bench_kernels --filter m8.`, BF16,
 median µs, 4 interleaved rounds, release, quiet machine). These are the
 development A/B measurements at commit `c6b33b6`, which chose the cutoff;
-the kernels have not changed since, and the quoted matvec times at m = 8
-are in results/kernels.jsonl (`batch.*.m8.bf16`), which differ from these
-by up to 25% from run to run:
+the kernels have not changed since. The quoted matvec times at m = 8 are
+in results/kernels.jsonl (`batch.{qkv,o_proj,down_proj}.m8.bf16`; swiglu
+and the LM head run MMA at m = 8). Their medians differ from these by up
+to 25% (down_proj: 37.1 against 29.7), and single runs differ more (‡ in
+results/roofline.md):
 
 | op (n x k) | MMA | matvec |
 | --- | ---: | ---: |
@@ -62,7 +64,8 @@ m = 8 when n <= 960 and up to m = 4 otherwise (`matmul_path`,
 `Tuning::matvec_max_m` = 0); an explicit `matvec_max_m` is a plain cutoff.
 The same under-occupation remains for m = 9..32 on o_proj and down_proj
 (batched decode at B = 16 and 32), where the matvec kernels do not reach;
-splitting k across threadgroups would be the fix, and is not done.
+splitting k across threadgroups would raise the threadgroup count, but it
+is neither built nor measured.
 
 ### A Q8_0 layout that did not pay
 

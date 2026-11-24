@@ -71,12 +71,15 @@ fanless, and a few minutes of sustained load slow minillm's CPU engine far
 more than they slow the GPU. Up to commit `ced6f62` the model benchmark ran
 all three formats in one 4-minute process, always BF16, then Q8_0, then F32,
 and every such process ended in thermal state `fair`. An independent
-reproduction found the CPU's Q8_0 and F32 rows 8-78% faster when each format
-ran alone from a cool machine, and minillm's own `minillm_bench` (built out
-of tree from the same minillm commit) agreed with the lone runs within 2%.
-Three fresh processes run back to back (BF16, Q8_0, F32) reproduced the slow
-numbers, so it is heat, not anything left over inside the process
-([results/heat/](../results/heat/README.md)):
+reproduction found the CPU's Q8_0 and F32 rows 6-78% faster when each format
+ran alone from a cool machine (medians of three lone runs), and minillm's
+own `minillm_bench` (built out of tree from the same minillm commit) agreed
+with the lone runs within 2%. Three fresh processes run back to back (BF16,
+Q8_0, F32) reproduced the slow numbers, so it is heat, not anything left
+over inside the process ([results/heat/](../results/heat/README.md)). That
+is shown cleanly for F32; the Q8_0 process of the three was contended (3
+watcher samples, a run the script now repeats), so for Q8_0 heat is the
+likely cause but not a separately shown one:
 
 | row (`ced6f62`) | engine | alone, cool | right after BF16 (2 min of load) | after BF16 and Q8_0 (4 min) | one process, as quoted before |
 | --- | --- | ---: | ---: | ---: | ---: |
@@ -87,16 +90,23 @@ numbers, so it is heat, not anything left over inside the process
 | Q8_0 decode, context 128 | CPU | 427.7 | 353.4 \* | | 358.2 |
 | | GPU | 379.1 | 376.5 \* | | 379.8 |
 
-(tok/s, one run each, median of 7 samples; "alone, cool" is the first of
-the reviewer's three lone runs, `--filter .f32.` / `--filter .q8_0.`; \* the
-Q8_0 process of the three in a row, during which mediaanalysisd ran at
-35-42% in 3 watcher samples.) The GPU
-lost 0-3% where the CPU lost up to 41%. Alternating CPU and GPU samples does
-not make heat fair: both engines meet the same temperature, but the CPU
-engine, on all ten cores, is the one that slows. A cool start per format
-removes the bias between formats; within one format's 1-2 minutes the
-machine can still warm, and every BENCH line records the thermal state at
-the end of its samples (`thermal_state`; merged rows keep each run's in
+(tok/s; each run's value is the median of 7 samples. One run each, except
+"one process, as quoted before": the median of the three runs merged in
+`results/superseded/20261124T035113Z`, each a process that ran BF16, Q8_0
+and F32 in turn. "alone, cool" is the first of the reviewer's three lone
+runs, `--filter .f32.` / `--filter .q8_0.`; \* the Q8_0 process of the three
+in a row, during which mediaanalysisd ran at 35-42% in 3 watcher samples.)
+The GPU lost 0-3% where the CPU lost up to 41% (51% at 128 tokens of F32
+prefill, a row not in the table: 1,109 against 2,258 alone). The GPU is not
+immune: its Q8_0 decode at batch 32 lost 12-14%, about as much as the CPU
+there. Alternating CPU and GPU samples does not make heat fair: both engines
+meet the same temperature, but the CPU engine is the one that slows: in
+prefill, which runs on all ten cores, and in decode too, where minillm runs
+every per-layer matvec on its four performance-core threads and only the LM
+head on ten (F32 decode at context 128: 131.9 to 108.6 tok/s). A cool start
+per format removes the bias between formats; within one format's 1-2 minutes
+the machine can still warm, and every BENCH line records the thermal state
+at the end of its samples (`thermal_state`; merged rows keep each run's in
 `run_thermal_states`), and `results/summary.md` marks with † a row that any
 run measured above `nominal`. The quoted numbers are therefore cool-machine
 numbers, the condition a short interactive job sees; a workload that keeps

@@ -370,8 +370,8 @@ def main():
                   "to, one embedding row) at the GPU's measured DRAM read ceiling" + cpu_note + ". Op sum: the pass rebuilt from `mm_bench_kernels` as above, from its `fast` rows (GPU) "
                   "or its `cpu` rows (`minillm::ops`, which run each op as that row's `cpu_ops` field says, not "
                   "exactly as `minillm::Model` sequences them). GPU exec: the command buffer's GPU time. Wall: "
-                  "1 / tok/s, as `mm_bench_model` measured it; for the GPU it adds recording, commit, the wait and "
-                  "reading the token back.", "",
+                  "1 / tok/s, as `mm_bench_model` measured it, each step's host argmax over the logits included for "
+                  "both engines; for the GPU it adds recording, commit and the wait.", "",
                   "| dtype | roof | GPU op sum | GPU exec | GPU wall | CPU op sum | CPU wall | GPU / CPU (wall, runs) |",
                   "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
         for dtype in ("bf16", "q8_0", "f32"):

@@ -8,27 +8,31 @@ measured against the M4's own memory-bandwidth and compute ceilings, which
 the repo also measures.
 
 **Headline: on an M4 MacBook Air, the GPU runs a 512-token prefill 3.5x
-faster than minillm's CPU engine on all ten cores (BF16: 8,582 against
-2,465 tok/s), at 55% of the GPU's measured fp32 SIMD-group MMA ceiling
-(on GPU execution time).** It is 3.5-3.9x in all three weight formats.
-Single-sequence decode is another story: a tie in BF16 (254 against 252
-tok/s) and a loss in Q8_0 (383 against 428, 0.89x). Both engines stream
-the same weights from the same unified memory, whose measured ceiling is
-114 GB/s for the GPU and 116 GB/s for the CPU, and the GPU's faster
-kernels lose their lead to about 0.5 ms per token of command-buffer and
-host round-trip overhead (0.48 ms in Q8_0, more than a third of its 1.3 ms
-bandwidth floor). With 32 sequences decoded together the GPU does 2,769 tok/s.
-minillm has no batched API, so that is 11x what the CPU engine gets
-running 32 copies in turn.
+faster than minillm's CPU engine, whose prefill matmuls use all ten cores
+(BF16: 8,582 against 2,465 tok/s), at 55% of the GPU's measured fp32
+SIMD-group MMA ceiling (on GPU execution time).** It is 3.5-3.9x in all
+three weight formats. Single-sequence decode is another story: a tie in
+BF16 (254 against 252 tok/s) and a loss in Q8_0 (383 against 428, 0.89x).
+Both engines stream the same weights from the same unified memory, whose
+measured ceiling is 114 GB/s for the GPU and 116 GB/s for the CPU, and the
+GPU's faster kernels lose their lead to about 0.5 ms per token of
+command-buffer and host round-trip overhead (0.48 ms in Q8_0, more than a
+third of its 1.3 ms bandwidth floor). With 32 sequences decoded together
+the GPU does 2,769 tok/s. minillm has no batched API, so that is 11x what
+the CPU engine gets running 32 copies in turn.
 
 Every number in this README comes from the release build of commit
 `bcf06ad` on an Apple M4 MacBook Air (Mac16,12, 10-core GPU, 4P + 6E CPU,
 16 GB, macOS 27.0.1), each benchmark run three times from a quiet machine
-at thermal state nominal. The merged output is in `results/*.jsonl`
-(the per-run raw files are not committed), tabulated by
-`tools/results_summary.py` and `tools/roofline.py`; the machine, both
-commits, the thermal state of every run and what the contention watcher
-saw are in those files' `META` lines.
+at thermal state nominal, except two kinds. The heat figures under
+"Measured cool" come from the earlier harness at commit `ced6f62`, in
+single runs, some on a deliberately warm machine (`results/heat/`,
+`results/superseded/20261124T035113Z`). The 16-token Q8_0 spread comes
+from three hand-run `bcf06ad` processes (`results/short-prefill/`). The
+merged output is in `results/*.jsonl` (the per-run raw files are not
+committed), tabulated by `tools/results_summary.py` and
+`tools/roofline.py`; the machine, both commits, the thermal state of every
+run and what the contention watcher saw are in those files' `META` lines.
 
 ## Results
 
@@ -49,9 +53,12 @@ runs' own ratios.
 | decode, batch 1, context 128, F32 | 133 | 155 | 1.16x | 74% of DRAM (79%) |
 | decode, batch 32, context 128, BF16 | 245 \* | 2,769 | 11.3x \* | 36% of DRAM (38%) |
 
-† minillm's defaults: prefill on all 10 threads; decode's per-layer
-matvecs on its 4 performance-core threads (its own tuning found all-core
-decode slower), the LM head on 10.
+† minillm's defaults: calls of at least 2^20 multiply-adds on all 10
+threads (prefill's matmuls, its attention at 512 tokens, the LM head);
+every smaller call, and every call that gives no work size (norms, RoPE,
+elementwise ops), on at most its 4 performance-core threads. That puts all
+of decode but the LM head on 4 (its own tuning found all-core decode
+slower).
 ‡ Prefill on GPU execution time, against min(MMA ceiling, the pass's
 FLOP/byte x DRAM bandwidth), so a 16-token pass is judged against
 bandwidth. Decode on wall clock, which includes the host round trip; in
@@ -86,12 +93,15 @@ In short ([docs/roofline.md](docs/roofline.md) has the details):
   to 1.3-1.4x between processes, because the GPU's short passes are
   bimodal).
 - **Measured cool.** On this fanless Air a few minutes of sustained load
-  slow the CPU engine by up to ~40% while the GPU loses 0-3%. An earlier
+  slow the CPU engine by up to ~50% (F32 prefill at 128 tokens: 1,109
+  tok/s after BF16 and Q8_0, 2,258 alone) while the GPU loses 0-3% in
+  prefill and batch-1 decode (12-14% in Q8_0 decode at batch 32). An earlier
   harness measured Q8_0 and F32 on a hot CPU and overstated their ratios
   (6.2x for F32 prefill; Q8_0 decode a GPU "win"); every format now runs
   in its own process from thermal state nominal
   ([docs/benchmarks.md](docs/benchmarks.md), "Heat"; `results/heat/`).
-  Under sustained load the GPU's lead is larger than these numbers say.
+  Under sustained load the GPU's lead is larger than these numbers say,
+  except in batched decode, where the GPU slowed about as much.
 
 ## What is in it
 
@@ -128,7 +138,8 @@ In short ([docs/roofline.md](docs/roofline.md) has the details):
   - `mm_bench_model`: the whole model, CPU engine against GPU.
 
   `tools/run_benchmarks.sh` runs them three times each on a machine it has
-  checked is quiet and cool, one weight format per model process. [docs/benchmarks.md](docs/benchmarks.md)
+  checked is quiet and cool, one weight format per model process.
+  [docs/benchmarks.md](docs/benchmarks.md)
 - **Roofline analysis**: [docs/roofline.md](docs/roofline.md).
 
 ## Build, test, run
