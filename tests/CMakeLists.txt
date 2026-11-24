@@ -20,13 +20,22 @@ mm_target(mm_test_common)
 # Under the asan preset the tests also run with Metal's API validation and
 # shader validation, which catches out-of-bounds device memory accesses inside
 # kernels: ASan for the GPU side.
+#
+# A skipped check FAILS the ctest run. A missing checkpoint or oracle file
+# makes a doctest case return early with no assertions, which doctest counts
+# as passed and the binary exits 0; minillm's shared main then prints
+# "[minillm] <n> check(s) skipped:" with the reasons (on stderr, which ctest
+# captures). Matching that line turns the skip into a failure, and
+# outputOnFailure shows the reasons. Running one binary by hand still skips
+# and prints the summary, as minillm's tests do.
 function(mm_add_test name)
   cmake_parse_arguments(ARG "" "" "SOURCES;LIBS" ${ARGN})
   add_executable(test_${name} ${ARG_SOURCES} "${MINILLM_DIR}/tests/common/doctest_main.cpp")
   target_link_libraries(test_${name} PRIVATE mm_test_common ${ARG_LIBS})
   mm_target(test_${name})
   add_test(NAME ${name} COMMAND test_${name})
-  set_tests_properties(${name} PROPERTIES TIMEOUT 1200)
+  set_tests_properties(${name} PROPERTIES TIMEOUT 1200
+    FAIL_REGULAR_EXPRESSION "\\[minillm\\] [0-9]+ check\\(s\\) skipped")
   if(MINILLM_SANITIZER STREQUAL "address")
     set_tests_properties(${name} PROPERTIES
       ENVIRONMENT "MTL_DEBUG_LAYER=1;MTL_SHADER_VALIDATION=1")
@@ -47,7 +56,13 @@ foreach(family matmul norm rope attention elementwise)
 endforeach()
 
 # The whole model: hidden states and greedy ids against torch, greedy ids
-# against minillm's CPU engine, batching.
+# against minillm's CPU engine, batching. Without the checkpoint every one of
+# its checks skips, and so the ctest run fails; say so at configure time.
+if(NOT EXISTS "${MINILLM_MODELS_DIR}/SmolLM2-135M/model.safetensors")
+  message(WARNING "minillm-metal: no checkpoint at ${MINILLM_MODELS_DIR}/SmolLM2-135M: "
+                  "test_gpu_model will skip and ctest will fail. See README: Getting the "
+                  "model, or pass -DMINILLM_MODELS_DIR=<dir holding SmolLM2-135M/>.")
+endif()
 mm_add_test(gpu_model
   SOURCES model/test_gpu_model.cpp
   LIBS mm_model minillm_tokenizer)
