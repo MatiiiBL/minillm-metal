@@ -13,3 +13,16 @@ mm_target(mm_bench_util)
 add_executable(mm_ceilings ceilings.cpp)
 target_link_libraries(mm_ceilings PRIVATE mm_bench_util)
 mm_target(mm_ceilings)
+
+# mm_bench_kernels: every kernel at SmolLM2's shapes, naive vs fast vs
+# minillm's CPU ops, with achieved GB/s and GFLOP/s.
+add_executable(mm_bench_kernels kernels.cpp)
+target_link_libraries(mm_bench_kernels PRIVATE mm_bench_util minillm_attention minillm_loader)
+mm_target(mm_bench_kernels)
+
+# mm_bench_model: prefill and decode tok/s, minillm's CPU engine against the
+# GPU, at several prompt lengths, weight formats and batch sizes.
+add_executable(mm_bench_model model.cpp)
+target_link_libraries(mm_bench_model PRIVATE mm_bench_util mm_model)
+target_compile_definitions(mm_bench_model PRIVATE MM_MODELS_DIR="${MINILLM_MODELS_DIR}")
+mm_target(mm_bench_model)
