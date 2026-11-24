@@ -40,7 +40,7 @@ sweep them, so a configuration a benchmark picks is one that has been tested:
   contexts up to 1024 keys (up to 16 splits); batched attention (several
   sequences, a rank-4 cache) at every `attention_rows` and `attention_splits`
   0, 1, 2, 3, 8, 64, with contexts up to 601 keys (up to 10 splits, each
-  several 32-key blocks); and every head_dim (32, 64, 128) and group size
+  at least two 32-key blocks); and every head_dim (32, 64, 128) and group size
   (1, 2, 3, 4, 8) the fast kernel has, at every `attention_rows` and
   `attention_vblock`, including a split decode step.
 

@@ -117,7 +117,7 @@ TEST_CASE("batched attention: each sequence reads only its own cache") {
   // n = 5 is not a multiple of 2 or 4, so with several rows per threadgroup
   // the last group of each sequence is partial. The longer contexts split
   // the keys across threadgroups at R = 1 (by default into 3, 2, 2 and 5
-  // splits; up to 3, 3, 3 and 10 as asked), each split several 32-key
+  // splits; up to 3, 3, 3 and 10 as asked), each split at least two 32-key
   // blocks, so the per-split partials of rows s * n + t and their combine
   // run for s > 0. The two single-token shapes after the first are steps of
   // mm_bench_model's batched decode at context 128, B = 2 and 8.
