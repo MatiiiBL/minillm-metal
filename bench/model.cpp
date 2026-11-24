@@ -19,7 +19,8 @@
 //     reported alongside.
 //   * CPU and GPU samples are interleaved (CPU, GPU, CPU, GPU, ...) so slow
 //     drift, such as this fanless machine heating up, hits both alike.
-//     Median of --samples samples (default 5), with min and max.
+//     Median of --samples samples (default 5), with min and max. --no-cpu
+//     skips the CPU engine, for interleaved A/B runs of GPU variants.
 
 #include <algorithm>
 #include <chrono>
@@ -58,6 +59,7 @@ struct Options {
   std::string filter;
   int samples = 5;
   int decode_steps = 32;
+  bool cpu = true;
 };
 
 Options parse(int argc, char** argv) {
@@ -73,11 +75,14 @@ Options parse(int argc, char** argv) {
       o.samples = std::max(3, std::atoi(argv[++i]));
     } else if (a == "--decode-steps" && i + 1 < argc) {
       o.decode_steps = std::max(4, std::atoi(argv[++i]));
+    } else if (a == "--no-cpu") {
+      o.cpu = false;
     } else {
       const bool help = a == "--help" || a == "-h";
       std::fprintf(help ? stdout : stderr,
                    "usage: mm_bench_model [--model DIR] [--filter SUBSTRING] [--samples N] "
-                   "[--decode-steps N] [tuning overrides]\n"
+                   "[--decode-steps N] [--no-cpu] [tuning overrides]\n"
+                   "  --no-cpu  GPU rows only (for interleaved A/B runs of GPU variants)\n"
                    "tuning overrides (ops::Tuning; 0 = the launcher's default), for sweeps:\n%s",
                    bench::tuning_usage().c_str());
       std::exit(help ? 0 : 1);
@@ -219,17 +224,17 @@ int main(int argc, char** argv) {
       if (!selected(opt, name)) continue;
       const std::vector<std::int32_t> ids = prompt(n, vocab, static_cast<std::uint32_t>(n));
       double gsec = 0;
-      cpu_prefill(cpu, ids);  // warm-up (and the GPU's scratch allocation)
+      if (opt.cpu) cpu_prefill(cpu, ids);  // warm-up (and the GPU's scratch allocation)
       gpu_prefill(gpu, ids, &gsec);
       std::vector<double> c, g, gk;
       for (int s = 0; s < opt.samples; ++s) {
-        c.push_back(cpu_prefill(cpu, ids));
+        if (opt.cpu) c.push_back(cpu_prefill(cpu, ids));
         g.push_back(gpu_prefill(gpu, ids, &gsec));
         gk.push_back(gsec);
       }
       const std::string extra = ",\"gpu_exec_ms\":" + std::to_string(bench::stats_of(gk).median * 1e3) +
                                 ",\"dispatches\":" + std::to_string(gpu.last_pass().dispatches);
-      report(name, "cpu", dn, n, c, ",\"threads\":" + std::to_string(minillm::num_threads()));
+      if (opt.cpu) report(name, "cpu", dn, n, c, ",\"threads\":" + std::to_string(minillm::num_threads()));
       report(name, "gpu", dn, n, g, extra);
     }
 
@@ -239,18 +244,18 @@ int main(int argc, char** argv) {
       if (!selected(opt, name)) continue;
       const std::vector<std::vector<std::int32_t>> prompts = {prompt(ctx, vocab, 99)};
       std::vector<Model> cpus;
-      cpus.emplace_back(cfg, w, kMaxSeq);
+      if (opt.cpu) cpus.emplace_back(cfg, w, kMaxSeq);
       double gsec = 0;
       std::size_t disp = 0;
-      cpu_decode(cpus, prompts, 4);
+      if (opt.cpu) cpu_decode(cpus, prompts, 4);
       gpu_decode(gpu, prompts, 4, &gsec, &disp);
       std::vector<double> c, g, gk;
       for (int s = 0; s < opt.samples; ++s) {
-        c.push_back(cpu_decode(cpus, prompts, opt.decode_steps));
+        if (opt.cpu) c.push_back(cpu_decode(cpus, prompts, opt.decode_steps));
         g.push_back(gpu_decode(gpu, prompts, opt.decode_steps, &gsec, &disp));
         gk.push_back(gsec / opt.decode_steps);
       }
-      report(name, "cpu", dn, opt.decode_steps, c, ",\"threads\":" + std::to_string(minillm::num_threads()));
+      if (opt.cpu) report(name, "cpu", dn, opt.decode_steps, c, ",\"threads\":" + std::to_string(minillm::num_threads()));
       report(name, "gpu", dn, opt.decode_steps, g,
              ",\"gpu_exec_ms_per_step\":" + std::to_string(bench::stats_of(gk).median * 1e3) +
                  ",\"dispatches\":" + std::to_string(disp));
@@ -265,19 +270,19 @@ int main(int argc, char** argv) {
       for (std::int64_t s = 0; s < b; ++s) prompts.push_back(prompt(128, vocab, static_cast<std::uint32_t>(1000 + s)));
       GpuModel gb(dev, cfg, w, kMaxSeqBatch, b, Impl::kFast);
       std::vector<Model> cpus;
-      for (std::int64_t s = 0; s < b; ++s) cpus.emplace_back(cfg, w, kMaxSeqBatch);
+      for (std::int64_t s = 0; opt.cpu && s < b; ++s) cpus.emplace_back(cfg, w, kMaxSeqBatch);
       double gsec = 0;
       std::size_t disp = 0;
-      cpu_decode(cpus, prompts, 2);
+      if (opt.cpu) cpu_decode(cpus, prompts, 2);
       gpu_decode(gb, prompts, 4, &gsec, &disp);
       std::vector<double> c, g, gk;
       for (int s = 0; s < opt.samples; ++s) {
-        c.push_back(cpu_decode(cpus, prompts, opt.decode_steps));
+        if (opt.cpu) c.push_back(cpu_decode(cpus, prompts, opt.decode_steps));
         g.push_back(gpu_decode(gb, prompts, opt.decode_steps, &gsec, &disp));
         gk.push_back(gsec / opt.decode_steps);
       }
       const std::int64_t tokens = b * opt.decode_steps;
-      report(name, "cpu", dn, tokens, c, ",\"batch\":" + std::to_string(b) + ",\"threads\":" + std::to_string(minillm::num_threads()));
+      if (opt.cpu) report(name, "cpu", dn, tokens, c, ",\"batch\":" + std::to_string(b) + ",\"threads\":" + std::to_string(minillm::num_threads()));
       report(name, "gpu", dn, tokens, g,
              ",\"batch\":" + std::to_string(b) + ",\"gpu_exec_ms_per_step\":" +
                  std::to_string(bench::stats_of(gk).median * 1e3) + ",\"dispatches\":" + std::to_string(disp));
