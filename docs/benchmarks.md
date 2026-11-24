@@ -39,6 +39,20 @@ alone, that kernel took 12.1, 12.1, 12.2 and 14.8 µs: something fixed when a
 case starts (where its arena lands in memory, most likely) sets its speed
 for the whole case, so a single process run is not a reproducible number.
 
+**A quiet machine, checked, not assumed.** Before every run the script
+waits for `tools/quiet_gate.sh all`: the GPU idle (IORegistry's device
+utilization), no process above 20% CPU in `top`'s instantaneous figures, and
+a load average under 3, three checks in a row. During the run,
+`tools/watch_contention.sh` samples `top` every ~2 s and records any other
+process above 25% CPU. A run with 3 or more such samples is set aside
+(`<bench>.run<i>.contended<k>.out`) and repeated, up to `MAX_ATTEMPTS`
+(default 3); every run's output ends with a
+`META {"program":"run_benchmarks",...}` line saying what the watcher saw, and
+`results/summary.md` lists it per run. A gate at the start alone was not
+enough: macOS's media analysis daemon paused while the gate looked and
+resumed minutes into a run, and the CPU baseline lost 5-45% of its tok/s
+(`results/superseded/20261124T031842Z`).
+
 Run nothing else on the machine meanwhile, GPU or CPU: two benchmarks
 running at once make each other's numbers meaningless (this was observed
 during development: medians 3-10x off their minimum). The machine is a

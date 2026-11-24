@@ -25,9 +25,9 @@ git_quiet -C "$tmp/minillm" commit -m init
 # The fake repo: the script, a CMake cache, a stub benchmark; committed.
 mkdir -p "$tmp/repo/tools" "$tmp/repo/build/release/bench" "$tmp/bin"
 cp "$script" "$tmp/repo/tools/run_benchmarks.sh"
-cp "$(dirname "$script")/merge_runs.py" "$tmp/repo/tools/merge_runs.py"
+for f in merge_runs.py quiet_gate.sh watch_contention.sh; do cp "$(dirname "$script")/$f" "$tmp/repo/tools/$f"; done
 printf 'MINILLM_DIR:PATH=%s\n' "$tmp/minillm" >"$tmp/repo/build/release/CMakeCache.txt"
-printf '#!/bin/sh\necho "META {\\"machine\\":\\"stub\\"}"\necho "BENCH {\\"name\\":\\"k\\",\\"value\\":1,\\"min\\":1,\\"max\\":1}"\necho "stub: WARNING: from the stub" >&2\n' \
+printf '#!/bin/sh\nsleep "${STUB_SLEEP:-0}"\necho "META {\\"machine\\":\\"stub\\"}"\necho "BENCH {\\"name\\":\\"k\\",\\"value\\":1,\\"min\\":1,\\"max\\":1}"\necho "stub: WARNING: from the stub" >&2\n' \
   >"$tmp/repo/build/release/bench/mm_bench_kernels"
 chmod +x "$tmp/repo/build/release/bench/mm_bench_kernels"
 printf 'build/\nresults/\n' >"$tmp/repo/.gitignore"
@@ -40,7 +40,7 @@ chmod +x "$tmp/bin/cmake"
 run() {  # run <expected status> <label> [env...]
   local want="$1" label="$2" out
   shift 2
-  out="$(env PATH="$tmp/bin:$PATH" COOLDOWN_SECONDS=0 "$@" bash "$tmp/repo/tools/run_benchmarks.sh" kernels 2>&1)"
+  out="$(env PATH="$tmp/bin:$PATH" COOLDOWN_SECONDS=0 QUIET_GATE=0 "$@" bash "$tmp/repo/tools/run_benchmarks.sh" kernels 2>&1)"
   local got=$?
   if [[ $got -ne $want ]]; then
     echo "FAIL: $label: exit $got, want $want"
@@ -61,6 +61,15 @@ sleep 1  # a new UTC timestamp for the next raw directory
 run 0 "RUNS=1: runs once" RUNS=1
 latest="$(ls -d "$tmp/repo/results/raw/"* | tail -1)"
 [[ $(ls "$latest"/kernels.run*.out | wc -l) -eq 1 ]] || { echo "FAIL: RUNS=1 did not run once"; fails=$((fails + 1)); }
+grep -q '"program":"run_benchmarks".*"contended_samples":' "$latest/kernels.run1.out" ||
+  { echo "FAIL: a run's output does not record what the watcher saw"; fails=$((fails + 1)); }
+sleep 1
+# Every other process counts as contention (limit -1) and the stub runs long
+# enough to be sampled: the run is repeated, then kept with a WARNING.
+run 0 "a contended run is repeated, then kept with a warning" RUNS=1 MAX_ATTEMPTS=2 WATCH_LIMIT=-1 STUB_SLEEP=9
+latest="$(ls -d "$tmp/repo/results/raw/"* | tail -1)"
+[[ -f "$latest/kernels.run1.contended1.out" ]] || { echo "FAIL: the contended attempt was not kept aside"; fails=$((fails + 1)); }
+grep -q "still contended after 2 attempts" <<<"$LAST_OUT" || { echo "FAIL: no warning for a run still contended"; fails=$((fails + 1)); }
 
 echo "dirty" >"$tmp/minillm/untracked"
 run 1 "minillm has an untracked file: refuses"

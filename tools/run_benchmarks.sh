@@ -14,6 +14,17 @@
 # percent from one process to the next (fresh allocations), while its samples
 # within a run agree to a few percent, so a single run is not reproducible.
 #
+# Every run waits for tools/quiet_gate.sh first (an idle GPU, no process
+# above 20% CPU, load under 3; QUIET_GATE=0 skips it), and runs under
+# tools/watch_contention.sh, which records every ~2 s sample in which another
+# process used more than 25% CPU. A run with 3 or more such samples is
+# contended: its output is kept as <bench>.run<i>.contended<k>.out and the run
+# is repeated, up to MAX_ATTEMPTS (default 3) times; a run still contended
+# after that is kept with a WARNING. Either way each run's output ends with a
+# META {"program":"run_benchmarks",...} line saying what the watcher saw.
+# (Photos' mediaanalysisd, for one, pauses while the machine is busy and
+# resumes minutes later, in the middle of a run.)
+#
 # Refuses to run unless both source trees are clean: this repo's and
 # minillm's (MINILLM_DIR, which the CPU baseline is built from), because a
 # number has to be traceable to two commits. ALLOW_DIRTY=1 overrides it for a
@@ -75,15 +86,44 @@ for ((r = 1; r <= runs; r++)); do
       kernels) bin=build/release/bench/mm_bench_kernels ;;
       model) bin=build/release/bench/mm_bench_model ;;
     esac
-    if [[ $first -eq 0 ]]; then
-      echo "run_benchmarks.sh: cooling down ${cooldown}s before $b (run $r of $runs)" >&2
-      sleep "$cooldown"
-    fi
-    first=0
     out="$raw/$b.run$r.out"
-    echo "run_benchmarks.sh: $b run $r of $runs -> $out" >&2
-    "$bin" >"$out" 2>&1
-    grep -E 'WARNING' "$out" >&2 || true
+    for ((attempt = 1; ; attempt++)); do
+      if [[ $first -eq 0 ]]; then
+        echo "run_benchmarks.sh: cooling down ${cooldown}s before $b (run $r of $runs)" >&2
+        sleep "$cooldown"
+      fi
+      first=0
+      if [[ "${QUIET_GATE:-1}" != "0" ]] && ! tools/quiet_gate.sh all "${GATE_TIMEOUT:-3600}" >&2; then
+        echo "run_benchmarks.sh: the machine never got quiet; stopping" >&2
+        exit 1
+      fi
+      echo "run_benchmarks.sh: $b run $r of $runs (attempt $attempt) -> $out" >&2
+      "$bin" >"$out" 2>&1 &
+      bench_pid=$!
+      tools/watch_contention.sh "$bench_pid" "${WATCH_LIMIT:-25}" >"$out.contention" &
+      watch_pid=$!
+      status=0
+      wait "$bench_pid" || status=$?
+      wait "$watch_pid" || true
+      if [[ $status -ne 0 ]]; then
+        echo "run_benchmarks.sh: $bin exited with status $status; see $out" >&2
+        exit 1
+      fi
+      samples=$(wc -l <"$out.contention" | tr -d ' ')
+      seen=$(cut -d' ' -f2- "$out.contention" | tr ' ' '\n' | sed 's/(.*//' | sort | uniq -c | sort -rn |
+             awk 'NF == 2 {printf "%s%s:%s", sep, $2, $1; sep=","}')
+      printf 'META {"program":"run_benchmarks","run":%d,"attempt":%d,"contended_samples":%d,"contenders":"%s"}\n' \
+        "$r" "$attempt" "$samples" "$seen" >>"$out"
+      rm -f "$out.contention"
+      grep -E 'WARNING' "$out" >&2 || true
+      if [[ $samples -lt 3 ]]; then break; fi
+      if [[ $attempt -ge ${MAX_ATTEMPTS:-3} ]]; then
+        echo "run_benchmarks.sh: WARNING: $b run $r still contended after $attempt attempts ($seen); kept" >&2
+        break
+      fi
+      echo "run_benchmarks.sh: $b run $r was contended ($samples samples: $seen); repeating it" >&2
+      mv "$out" "$raw/$b.run$r.contended$attempt.out"
+    done
   done
 done
 for b in "${benches[@]}"; do

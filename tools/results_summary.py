@@ -131,8 +131,9 @@ def main():
              "`results/model.jsonl`; do not edit by hand.", ""]
 
     # ---- provenance --------------------------------------------------------
-    lines += ["## Provenance", "", "| benchmark | runs | machine | GPU | macOS | commit | minillm | thermal state, each run (start → end) |",
-              "| --- | ---: | --- | --- | --- | --- | --- | --- |"]
+    lines += ["## Provenance", "", "| benchmark | runs | machine | GPU | macOS | commit | minillm | thermal state, each run (start → end) | "
+              "samples with another process > 25% CPU, each run |",
+              "| --- | ---: | --- | --- | --- | --- | --- | --- | --- |"]
     metas_by = [("mm_ceilings", c_meta), ("mm_bench_model", m_meta)]
     k_meta_path = os.path.join(args.results, "kernels.jsonl")
     if os.path.exists(k_meta_path):
@@ -145,10 +146,13 @@ def main():
         mdirty = " (dirty)" if any(m.get("minillm_dirty") not in (False, "false") for m in starts) else ""
         thermal = ", ".join(f"{a.get('thermal_state', '?')} → {b.get('thermal_state_end', '?')}"
                             for a, b in zip(starts, ends))
+        watch = [m for m in metas if m.get("program") == "run_benchmarks"]
+        seen = ", ".join(str(m.get("contended_samples", "?")) + (f" ({m['contenders']})" if m.get("contenders") else "")
+                         for m in watch) or "not recorded"
         lines.append(f"| {name} | {len(starts)} | {start.get('machine', '?')}, {start.get('cpu', '?')} | "
                      f"{start.get('gpu', '?')}, {start.get('gpu_cores', '?')} cores | {start.get('macos', '?')} | "
                      f"`{str(start.get('commit', '?'))[:10]}`{dirty} | `{str(start.get('minillm_commit', '?'))[:10]}`{mdirty} | "
-                     f"{thermal} |")
+                     f"{thermal} | {seen} |")
     lines += ["", "Every value below is the median over the runs of each run's median (`tools/merge_runs.py`); "
               "\"runs\" columns give the lowest and highest run median.", ""]
 
