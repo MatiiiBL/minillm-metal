@@ -15,15 +15,38 @@ minillm's own tolerance policy: its `tests/common/` (the `.npy` reader,
 | Each kernel, golden data | same | every file in minillm's `oracle/data/ops/` (PyTorch) | same |
 | BF16 / Q8_0 weights | `test_matmul`, `test_elementwise` | `ref::` on `convert_to_f32(w)`, which is what minillm defines a BF16 or Q8_0 weight to mean | `kMatmul`; embedding bit for bit |
 | Whole model, layer by layer | `test_gpu_model` | `oracle/data/model/` (F32, BF16) and `model_q8_0/` (torch on the rounded weights) | `kHiddenState`, `kLogits` |
+| Logits as `forward()` returns them (no hook), alone and as both sequences of a batch | `test_gpu_model` | same | `kLogits` |
 | Greedy generation | `test_gpu_model` | torch's 64 ids per oracle prompt | exact |
 | Greedy generation | `test_gpu_model` | minillm's CPU engine, 96 tokens, 9 prompts, 3 formats | exact |
 | Batching | `test_gpu_model` | the same sequences decoded one at a time | exact |
 
 Both implementations of every op (`Impl::kNaive`, `Impl::kFast`) run every
-check. The fast kernels' launch choices (MMA tile, matvec cutoff, SIMD-groups
-per threadgroup, attention split-K width) are exposed in `ops::Tuning`, and
-`test_matmul` / `test_attention` sweep every value, so a configuration a
-benchmark picks is one that has been tested.
+check. Where the fast kernel has no instance for a shape (for example
+attention at head_dim 8 or 16, or a matmul whose k is not a multiple of 8),
+`kFast` runs the naive kernel; the cases that rely on that say so.
+
+The fast kernels' launch choices are exposed in `ops::Tuning`, and the tests
+sweep them, so a configuration a benchmark picks is one that has been tested:
+
+- `test_matmul` runs `matmul`, `matmul_add` and `matmul_swiglu` at every
+  combination of `mma_tile` 1-3, `matvec_max_m` 1-8 and `matvec_simdgroups`
+  1, 2, 4, 8, for every weight format, on shapes that reach every MMA tile
+  and the matvec kernels' NM = 1, 2, 4, 8 instances (full and partial row
+  groups), plus k = 8, 16, 24 mod 32, where m <= 8 takes the matvec kernels
+  at any cutoff.
+- `test_attention` runs single-sequence attention at every combination of
+  `attention_simdgroups` 1, 2, 3, 8, 32, `attention_splits` 0 (default), 1,
+  2, 5, 64, `attention_vblock` 1, 4, 8 and `attention_rows` 1, 2, 4, with
+  contexts up to 1024 keys (up to 16 splits); batched attention (several
+  sequences, a rank-4 cache) at every `attention_rows` and `attention_splits`
+  0, 1, 2, 3, 8, 64, with contexts up to 601 keys (up to 10 splits, each
+  several 32-key blocks); and every head_dim (32, 64, 128) and group size
+  (1, 2, 3, 4, 8) the fast kernel has, at every `attention_rows` and
+  `attention_vblock`, including a split decode step.
+
+Together the tests dispatch every kernel instance in the library but one:
+`attention_fast_hd128_g8_vb8_r4` needs more than the M4's 32 KB of
+threadgroup memory, so the launcher runs R = 2 there.
 
 ## Running
 
@@ -38,10 +61,16 @@ memory accesses inside the kernels: the GPU-side equivalent of ASan. A kernel
 that reads one element past a buffer fails the test even if the result
 happens to be right.
 
-`test_gpu_model` needs the checkpoint in `models/SmolLM2-135M/` (see the
-README); without it, and without minillm's `oracle/data/`, the oracle checks
-skip with a message naming the missing file, and the skip summary at the end
-of each test binary lists them. A green run with skips is not a green run.
+`test_gpu_model` needs the checkpoint in `models/SmolLM2-135M/` (a fresh
+worktree has none: pass `-DMINILLM_MODELS_DIR=<dir holding SmolLM2-135M/>`
+when configuring; configure warns if it is missing). Without it, or without
+a file of minillm's `oracle/data/` (an oracle prompt of the fixed prompt set
+included), a check skips with a message naming the missing file, and the
+binary ends with minillm's skip summary, `[minillm] <n> check(s) skipped:`.
+ctest fails any test whose output contains that line
+(`FAIL_REGULAR_EXPRESSION` in `tests/CMakeLists.txt`) and shows the reasons,
+so a run with skips is red. A binary run by hand still exits 0 on a skip;
+read its summary.
 
 ## Adding a kernel
 
