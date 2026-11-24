@@ -55,24 +55,126 @@ For m > 8: tiled for the SIMD-group matrix unit.
   checks (m and n need not be tile multiples), which makes the residual
   epilogue free.
 
-## attention (`kernels/attention.metal`)
+## attention (`kernels/attention.metal`, `kernels/attention_mma.metal`)
 
-Causal grouped-query attention over the KV cache; one threadgroup per
-(query row, KV head).
+Causal grouped-query attention over the KV cache, minillm's semantics: row t
+attends to positions `[0, start_pos + t]`, no mask tensor. Two fast kernels;
+the launcher picks one per call (below).
+
+### The SIMD-group kernel (`attention_fast`): decode and short chunks
+
+One threadgroup per (R query rows, KV head).
 
 - The G query heads that share a KV head (G = 3 for SmolLM2) are processed
-  together, so every K and V element read feeds G heads.
+  together, so every K and V element read feeds G heads; R = 2 rows per
+  threadgroup in prefill, 1 in decode.
 - Keys go in blocks of 32, one per lane: each lane computes its key's G scores
   with float4 loads against q held in threadgroup memory.
 - Online softmax (running max, running sum, rescaled accumulators): scores are
-  never stored and K and V are each read once. Future keys get no weight;
-  there is no mask tensor, as in minillm.
+  never stored and K and V are each read once. Future keys get no weight.
 - V: lane `l` owns output dimensions `l, l + 32, ...`; each key's probability
   is broadcast with `simd_shuffle` and its V row read with coalesced loads.
 - Split-K: NSG SIMD-groups share a threadgroup, taking key blocks
   `sg, sg + NSG, ...`, and combine their (max, sum, accumulator) partials in
-  threadgroup memory. Decode has only n_kv_heads = 3 threadgroups of work, so
-  this is where its parallelism comes from.
+  threadgroup memory; in decode the keys are also split across threadgroups
+  (flash-decoding) and merged by `attention_combine`. Decode has only
+  n_kv_heads = 3 (row, KV head) pairs of work, so this is where its
+  parallelism comes from.
+
+It is issue-bound in prefill: per key and per (row, head) channel it spends
+a `simd_shuffle` and a chain of FMAs, and nothing runs on the matrix unit.
+Cutting its K/V traffic does not help (R = 4 rows per threadgroup, a quarter
+of the loads, was 21-38% slower than R = 1: each extra row is more of the
+same instructions). At prefill n = 512 it does the 0.30 GFLOP of QK and PV
+in ~570 µs, 0.53 TFLOP/s, 15% of the M4's measured fp32 FMA peak.
+
+### The MMA kernel (`attention_mma`): prefill
+
+Flash attention on `simdgroup_float8x8`, fp32 throughout.
+
+- **Rows.** For one sequence and one KV head, the G query heads that read it
+  are stacked into the M dimension: channel `c = t * G + g` is (token t,
+  query head `h_kv * G + g`). A threadgroup owns 32 consecutive channels,
+  8 per SIMD-group (one fragment's rows); tokens need not align with the
+  tile, each row has its own causal limit, and G can be anything. Every K
+  and V element staged feeds all 32 rows. A SIMD-group's q fragments stay
+  in registers for the whole pass.
+- **Keys** in blocks of 32 (16 at head_dim 128, where 32 would need 33 KB of
+  threadgroup memory), staged in threadgroup memory with rows padded by 4
+  floats; each thread's loads of the next block are issued before the
+  current block's MMAs. Rows past the pass's last key are zero-filled, never
+  read.
+- **Both products are MMAs**: `S = q kᵀ` (k loaded transposed) and
+  `O += P v`. The online softmax runs on the S fragments in registers: in an
+  8x8 fragment lane `l` holds row `4 l[4] + 2 l[2] + l[1]`, columns
+  `4 l[3] + 2 l[0]` and `+ 1` (`l[b]` = bit b of the lane id; the layout
+  MLX's steel kernels use too), so a row's 8 elements sit on the 4 lanes
+  that differ in bits 0 and 3, and its max and sum are two
+  `simd_shuffle_xor` steps. P never leaves registers.
+- A SIMD-group skips a block wholly in its rows' future; threadgroups are
+  launched heaviest (latest rows) first.
+- **Non-finite inputs** reach exactly the outputs they reach in
+  `ref::attention`. A row whose keys so far all score -inf (a -inf in K can
+  do that to a whole first block) subtracts 0 instead of its -inf max, so
+  those keys get P = 0, never `exp(-inf - -inf)` = NaN. And an MMA
+  multiplies every row's P by every key's V, so a non-finite V at a key in
+  some row's future would make that row NaN (P = 0 times inf) where
+  `ref::` never reads the key: a block whose V is not finite (checked only
+  in blocks that hold some row's future) does its `P v` lane by lane
+  instead, each row skipping its future keys. The check is free within the
+  benchmarks' noise. The SIMD-group kernel handles both cases too (a -inf
+  running max gives probability 0; with R > 1, the at most R - 1 keys in
+  the last block that an earlier row of the group must not see are
+  accumulated only into the rows that see them), and `test_attention`
+  checks both cases on all three kernels.
+
+One tile per head_dim. At head_dim 64, 16-key blocks or 8 SIMD-groups were no
+better than 32 keys and 4 SIMD-groups; 2 SIMD-groups, or two fragments (16
+rows) per SIMD-group, were slower at every prefill size.
+
+### Which kernel
+
+`ops::attention` uses the MMA kernel when a (sequence, KV head) has at least
+72 query channels (`n_tokens * G`, 24 tokens for SmolLM2), or at least 48
+(16 tokens) when the pass has at most 256 keys (`start_pos + n_tokens`);
+never for decode; for head_dim 32, 64 and 128 and views aligned for its
+float2 / float4 accesses. Otherwise the SIMD-group kernel runs.
+`Tuning::attention_mma` overrides it (1 = never, 2 = wherever the kernel
+applies) for sweeps and tests.
+
+Measured on the M4, release build, interleaved runs on a GPU shared with
+other jobs; minimum over 7 rounds (11 for the n = 16 chunks and ctx 2048
+n = 24), µs:
+
+| prefill, n = ctx | 16 | 64 | 128 | 256 | 512 |
+| --- | --- | --- | --- | --- | --- |
+| SIMD-group kernel | 11.3 | 18.6 | 46.3 | 155 | 569 |
+| MMA kernel | 5.8 | 9.8 | 17.7 | 48.4 | 154 |
+
+| chunk: n new rows, MMA / SIMD-group | ctx 128 | ctx 512 | ctx 2048 |
+| --- | --- | --- | --- |
+| n = 16 | 16.3 / 15.4 | 55.8 / 48.2 | 206 / 151 |
+| n = 24 | 15.3 / 18.7 | 51.8 / 63.9 | 195 / 196 |
+| n = 32 | 15.7 / 22.6 | 52.2 / 75.1 | 201 / 256 |
+| n = 64 | 16.0 / 37.6 | 54.7 / 123 | 213 / 529 |
+| n = 128 | | 75.7 / 222 | 338 / 1020 |
+
+In prefill the MMA kernel is 1.9-3.7x faster; at n = 512 it does the 0.30
+GFLOP in 154-187 µs (best and median run), 1.6-2.0 TFLOP/s, 44-54% of the
+measured MMA peak. In the forward pass (`mm_bench_model`, BF16, median of 8
+interleaved rounds) prefill GPU time drops from 84 to 70 ms at 512 tokens
+and from 42 to 35 ms at 256; below that the difference is within the noise.
+
+With few channels it loses because it has few threadgroups
+(`ceil(n * G / 32) * n_kv_heads * n_seqs`: 6 for a 16-token chunk of SmolLM2)
+and each walks all its keys block after block: its time is flat in n there
+(about 52 µs at ctx 512, 200 µs at ctx 2048, for any n up to 64), a
+latency-bound chain, while the SIMD-group kernel splits the keys across
+threadgroups and SIMD-groups and costs in proportion to channels times keys.
+With few keys the chain is short and the MMA kernel's lower overhead wins
+(2x at 16-token prefill). The rule counts channels because they are what
+fills the 32-row tiles and what the SIMD-group kernel's cost scales with; it
+was measured at G = 3 only.
 
 ## rmsnorm, softmax (`kernels/norm.metal`)
 

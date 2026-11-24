@@ -81,8 +81,8 @@ Attention, f32, SmolLM2's 9/3 heads of 64, `start_pos` = context − n:
 | --- | --- | --- | --- |
 | `decode.attention.ctx{128,512,2048}.n1` | 1 | 1 | 128, 512, 2048 |
 | `batch.attention.ctx128.n1.b{2,4,8,16,32}` | 2..32 | 1 | 128 each |
-| `chunk.attention.ctx{512,2048}.n{4,16,64}` | 1 | 4, 16, 64 | 512, 2048 (chunked prefill; n = 1 is the decode case) |
-| `prefill.attention.ctx{128,512}.n{128,512}` | 1 | 128, 512 | = n |
+| `chunk.attention.ctx{512,2048}.n{4,16,32,64,128}` | 1 | 4..128 | 512, 2048 (chunked prefill; n = 1 is the decode case) |
+| `prefill.attention.ctx{16,...,512}.n{16,64,128,256,512}` | 1 | 16..512 | = n |
 
 Each case has a `fast` row, a `naive` row at m = 1 and m = 128 and for
 decode and prefill attention (one decode and one prefill size show the gap;

@@ -194,6 +194,45 @@ void record_elementwise(Device& d, Batch& b, const char* name, Impl impl, const 
   }
 }
 
+/// Whether attention runs on the MMA (flash-attention) kernel. It exists for
+/// head_dim 32, 64 and 128, any group size, and reads q and out as float2,
+/// K and V as float4.
+bool use_attention_mma(const AttentionParams& p, const GTensor& q, const GTensor& k_cache,
+                       const GTensor& v_cache, const GTensor& out) {
+  const bool supported = (p.head_dim == 32 || p.head_dim == 64 || p.head_dim == 128) && q.offset % 8 == 0 &&
+                         out.offset % 8 == 0 && k_cache.offset % 16 == 0 && v_cache.offset % 16 == 0;
+  if (!supported || tuning().attention_mma == 1) return false;
+  if (tuning().attention_mma == 2) return true;
+  // By query channels (row, query head) per (sequence, KV head), what fills
+  // the kernel's 32-row tiles, and keys. Measured with G = 3
+  // (docs/kernels.md): with few channels the MMA kernel has few
+  // threadgroups, each walking every key in series, and loses to the
+  // SIMD-group kernel, which splits the keys; from 72 channels (24 tokens)
+  // it ties or wins at every context, 2-3x in long chunks, and from 48 (16
+  // tokens) it wins 2x while the keys are few (prefill from position 0) but
+  // loses by 15-35% at 512-2048 keys. Never for decode.
+  const std::uint64_t channels = static_cast<std::uint64_t>(p.n_tokens) * (p.n_q_heads / p.n_kv_heads);
+  const std::uint64_t keys = static_cast<std::uint64_t>(p.start_pos) + p.n_tokens;
+  return p.n_tokens > 1 && (channels >= 72 || (channels >= 48 && keys <= 256));
+}
+
+void record_attention_mma(Device& d, Batch& b, const GTensor& q, const GTensor& k_cache,
+                          const GTensor& v_cache, const GTensor& out, const AttentionParams& p) {
+  // The kernel's tile (kernels/attention_mma.metal): 4 SIMD-groups of 8 rows,
+  // key blocks of 32 (16 at head_dim 128).
+  constexpr std::uint64_t kSimdgroups = 4;
+  const std::uint64_t bk = p.head_dim == 128 ? 16 : 32;
+  const std::uint64_t channels = static_cast<std::uint64_t>(p.n_tokens) * (p.n_q_heads / p.n_kv_heads);
+  b.set_pipeline(d.kernel("attention_mma_hd" + std::to_string(p.head_dim)));
+  bind(b, 0, q);
+  bind(b, 1, k_cache);
+  bind(b, 2, v_cache);
+  bind(b, 3, out);
+  b.set_value(4, p);
+  b.set_threadgroup_memory(0, 2 * bk * (p.head_dim + 4) * sizeof(float));
+  b.dispatch_groups({ceil_div(channels, 8 * kSimdgroups), p.n_kv_heads, p.n_seqs}, {32 * kSimdgroups, 1, 1});
+}
+
 }  // namespace
 
 const char* impl_name(Impl impl) { return impl == Impl::kNaive ? "naive" : "fast"; }
@@ -473,6 +512,10 @@ void attention(Device& d, Batch& b, const GTensor& q, const GTensor& k_cache,
                     scale};
   if (q.dim(0) == 0) return;
   const std::int64_t group = n_q_heads / n_kv_heads;
+  if (impl == Impl::kFast && use_attention_mma(p, q, k_cache, v_cache, out)) {
+    record_attention_mma(d, b, q, k_cache, v_cache, out, p);
+    return;
+  }
   const bool fast_ok = (head_dim == 32 || head_dim == 64 || head_dim == 128) &&
                        (group == 1 || group == 2 || group == 3 || group == 4 || group == 8);
   if (impl == Impl::kFast && fast_ok) {

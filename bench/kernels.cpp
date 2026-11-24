@@ -698,10 +698,12 @@ std::vector<Case> all_cases() {
   for (const std::int64_t b : {2, 4, 8, 16, 32}) add_attention(cs, "batch", b, 1, 128, false);
   // Chunked prefill: a chunk of n tokens after context - n cached ones (n = 1
   // is decode.attention at the same context).
+  // The MMA kernel takes over from the SIMD-group kernel between 16 and 32
+  // new rows here (see ops::attention), so the chunk sizes straddle that.
   for (const std::int64_t ctx : {512, 2048}) {
-    for (const std::int64_t n : {4, 16, 64}) add_attention(cs, "chunk", 1, n, ctx, false);
+    for (const std::int64_t n : {4, 16, 32, 64, 128}) add_attention(cs, "chunk", 1, n, ctx, false);
   }
-  for (const std::int64_t n : {128, 512}) add_attention(cs, "prefill", 1, n, n, true);
+  for (const std::int64_t n : {16, 64, 128, 256, 512}) add_attention(cs, "prefill", 1, n, n, n == 128 || n == 512);
   return cs;
 }
 

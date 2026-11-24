@@ -80,6 +80,7 @@ inline constexpr TuningKnob kTuningKnobs[] = {
     {"--attention-splits", "attention_splits", &ops::Tuning::attention_splits, "split-K threadgroups per (row, KV head)"},
     {"--attention-vblock", "attention_vblock", &ops::Tuning::attention_vblock, "V rows loaded ahead: 1, 4 or 8"},
     {"--attention-rows", "attention_rows", &ops::Tuning::attention_rows, "query rows per attention threadgroup: 1, 2 or 4"},
+    {"--attention-mma", "attention_mma", &ops::Tuning::attention_mma, "MMA attention: 1 = never, 2 = wherever it applies"},
 };
 
 /// If argv[i] is a knob's flag followed by a value, sets ops::tuning()'s

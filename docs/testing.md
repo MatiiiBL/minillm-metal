@@ -45,6 +45,15 @@ sweep them, so a configuration a benchmark picks is one that has been tested:
   at least two 32-key blocks); and every head_dim (32, 64, 128) and group size
   (1, 2, 3, 4, 8) the fast kernel has, at every `attention_rows` and
   `attention_vblock`, including a split decode step.
+- Every attention check (random shapes, edge shapes, batched, the torch
+  golden data, argument validation) runs four ways: the naive kernel, the
+  SIMD-group kernel (`attention_mma` = 1), the MMA kernel forced on wherever
+  it applies (`attention_mma` = 2) and the launcher's own choice. The MMA
+  kernel's edge shapes add group sizes 5, 6 and 16, head_dim 96 (no MMA
+  instance: it falls back), and chunks that start mid-cache with partial
+  tiles. Keys that score -inf (including rows that see nothing else, which
+  are NaN in `ref::` too) and non-finite K and V at keys in an earlier row's
+  future must reach exactly the outputs `ref::attention` gives, on all four.
 
 Together the tests dispatch every kernel instance in the library but one:
 `attention_fast_hd128_g8_vb8_r4` needs more than the M4's 32 KB of
