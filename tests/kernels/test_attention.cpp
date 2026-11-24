@@ -116,12 +116,12 @@ TEST_CASE("batched attention: each sequence reads only its own cache") {
   };
   // n = 5 is not a multiple of 2 or 4, so with several rows per threadgroup
   // the last group of each sequence is partial. The longer contexts split
-  // the keys across threadgroups at R = 1 (by default into 2, 2, 2 and 5
-  // splits; up to 2, 3, 3 and 10 as asked), each split several 32-key
+  // the keys across threadgroups at R = 1 (by default into 3, 2, 2 and 5
+  // splits; up to 3, 3, 3 and 10 as asked), each split several 32-key
   // blocks, so the per-split partials of rows s * n + t and their combine
-  // run for s > 0. The first two are mm_bench_model's batched decode near
-  // context 128 at B = 2 and 8.
-  const BatchCase shapes[] = {{3, 5, 5, 16}, {2, 1, 127, 128}, {8, 1, 130, 131}, {4, 3, 150, 160},
+  // run for s > 0. The two single-token shapes after the first are steps of
+  // mm_bench_model's batched decode at context 128, B = 2 and 8.
+  const BatchCase shapes[] = {{3, 5, 5, 16}, {2, 1, 150, 151}, {8, 1, 130, 131}, {4, 3, 150, 160},
                               {3, 1, 600, 601}};
   const std::int64_t hq = 9, hk = 3, hd = 64;
   const float scale = 0.125f;
