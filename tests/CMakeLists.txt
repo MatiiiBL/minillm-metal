@@ -45,3 +45,9 @@ foreach(family matmul norm rope attention elementwise)
     SOURCES kernels/test_${family}.cpp
     LIBS mm_metal minillm_ops minillm_loader)
 endforeach()
+
+# The whole model: hidden states and greedy ids against torch, greedy ids
+# against minillm's CPU engine, batching.
+mm_add_test(gpu_model
+  SOURCES model/test_gpu_model.cpp
+  LIBS mm_model minillm_tokenizer)
