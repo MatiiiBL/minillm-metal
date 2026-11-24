@@ -47,21 +47,90 @@ Weight make_weight(std::int64_t n, std::int64_t k, DType dtype, std::uint64_t se
   return out;
 }
 
-void check_random(std::int64_t m, std::int64_t n, std::int64_t k, DType dtype, Impl impl,
-                  std::uint64_t seed) {
+std::string shape_label(std::int64_t m, std::int64_t n, std::int64_t k, DType dtype) {
+  return std::string(minillm::dtype_name(dtype)) + " m=" + std::to_string(m) + " n=" + std::to_string(n) +
+         " k=" + std::to_string(k);
+}
+
+/// One random matmul, uploaded, with ref::matmul's result. The sweep below
+/// makes each once and checks it at every launch choice: nothing here
+/// depends on the choice.
+struct MatmulCase {
+  std::string what;
+  GTensor gx, gw;
+  Tensor expected;
+};
+
+MatmulCase make_case(std::int64_t m, std::int64_t n, std::int64_t k, DType dtype, std::uint64_t seed) {
   const Tensor x = mt::random_tensor(Shape{m, k}, seed);
   const Weight w = make_weight(n, k, dtype, seed + 1);
-  Tensor expected = Tensor::empty(Shape{m, n});
-  minillm::ref::matmul(x, w.as_f32, expected);
+  MatmulCase c{shape_label(m, n, k, dtype), up(x), up(w.stored), Tensor::empty(Shape{m, n})};
+  minillm::ref::matmul(x, w.as_f32, c.expected);
+  return c;
+}
 
-  const GTensor gx = up(x);
-  const GTensor gw = up(w.stored);
-  const GTensor gout = zeros(Shape{m, n});
-  run([&](auto& d, auto& b) { minillm::metal::ops::matmul(d, b, gx, gw, gout, impl); });
-  mt::assert_allclose(gout.host(), expected, tol::kMatmul,
-                      std::string("matmul ") + label(impl) + " " + minillm::dtype_name(dtype) +
-                          " m=" + std::to_string(m) + " n=" + std::to_string(n) +
-                          " k=" + std::to_string(k));
+void check_case(const MatmulCase& c, Impl impl) {
+  const GTensor gout = zeros(c.expected.shape());
+  run([&](auto& d, auto& b) { minillm::metal::ops::matmul(d, b, c.gx, c.gw, gout, impl); });
+  mt::assert_allclose(gout.host(), c.expected, tol::kMatmul,
+                      std::string("matmul ") + label(impl) + " " + c.what);
+}
+
+void check_random(std::int64_t m, std::int64_t n, std::int64_t k, DType dtype, Impl impl,
+                  std::uint64_t seed) {
+  check_case(make_case(m, n, k, dtype, seed), impl);
+}
+
+/// matmul_add's and matmul_swiglu's inputs, uploaded, with their ref::
+/// compositions: res + x · wᵀ, and silu(x · wᵀ) * (x · w_upᵀ).
+struct FusedCase {
+  std::string what;
+  Tensor res;
+  GTensor gx, gw, gwu;
+  Tensor add_expected, swiglu_expected;
+};
+
+FusedCase make_fused_case(std::int64_t m, std::int64_t n, std::int64_t k, DType dtype,
+                          std::uint64_t seed) {
+  // x scaled by 1/sqrt(k), so the projections come out O(1) as they do in
+  // the model. With N(0, 1) x they are ~sqrt(k) ~ 39, and silu(g) * u
+  // multiplies g's (tolerated) matmul error by |u|; plain matmul is held to
+  // kMatmul at N(0, 1) by the tests above.
+  Tensor x = mt::random_tensor(Shape{m, k}, seed);
+  const float x_scale = 1.0f / std::sqrt(static_cast<float>(k));
+  for (std::int64_t i = 0; i < x.numel(); ++i) x.f32()[i] *= x_scale;
+  const Tensor res = mt::random_tensor(Shape{m, n}, seed + 1);
+  const Weight w = make_weight(n, k, dtype, seed + 2);
+  const Weight w_up = make_weight(n, k, dtype, seed + 3);
+
+  Tensor xw = Tensor::empty(Shape{m, n});
+  minillm::ref::matmul(x, w.as_f32, xw);
+  Tensor add_expected = Tensor::empty(Shape{m, n});
+  minillm::ref::add(res, xw, add_expected);
+  Tensor up_xw = Tensor::empty(Shape{m, n});
+  minillm::ref::matmul(x, w_up.as_f32, up_xw);
+  Tensor swiglu_expected = Tensor::empty(Shape{m, n});
+  minillm::ref::silu_mul(xw, up_xw, swiglu_expected);
+  return FusedCase{shape_label(m, n, k, dtype), res, up(x), up(w.stored), up(w_up.stored),
+                   add_expected, swiglu_expected};
+}
+
+/// Runs both fused ops, matmul_add with the residual aliasing its output.
+void check_fused(const FusedCase& c, Impl impl) {
+  const Shape shape = c.res.shape();
+  const GTensor h = up(c.res);  // residual, updated in place
+  const GTensor swiglu = zeros(shape);
+  const GTensor scratch = zeros(shape);
+  const GTensor scratch2 = zeros(shape);
+  run([&](auto& d, auto& b) {
+    minillm::metal::ops::matmul_add(d, b, c.gx, c.gw, h, h, scratch, impl);
+    minillm::metal::ops::matmul_swiglu(d, b, c.gx, c.gw, c.gwu, swiglu, scratch2, impl);
+  });
+  // A matmul result feeds one more rounding (the add, or silu times up),
+  // so the matmul tolerance carries over.
+  const std::string what = std::string(label(impl)) + " " + c.what;
+  mt::assert_allclose(h.host(), c.add_expected, tol::kMatmul, "matmul_add " + what);
+  mt::assert_allclose(swiglu.host(), c.swiglu_expected, tol::kMatmul, "matmul_swiglu " + what);
 }
 
 }  // namespace
@@ -138,19 +207,33 @@ TEST_CASE("every fast launch choice is correct: MMA tiles, matvec cutoff, SIMD-g
   struct Case {
     std::int64_t m, n, k;
   };
-  const Case cases[] = {{1, 576, 576}, {3, 96, 64}, {8, 1536, 576}, {9, 576, 576},
-                        {17, 40, 96},  {64, 192, 576}, {79, 576, 1536}, {130, 200, 64}};
-  for (const int tile : {1, 2, 3}) {
-    for (const int max_m : {1, 4, 8}) {
-      for (const int sgs : {1, 2, 4}) {
-        gops::tuning().mma_tile = tile;
-        gops::tuning().matvec_max_m = max_m;
-        gops::tuning().matvec_simdgroups = sgs;
-        for (const DType dtype : {DType::F32, DType::BF16, DType::Q8_0}) {
-          std::uint64_t seed = 900;
-          for (const Case& c : cases) {
+  // matmul, matmul_add and matmul_swiglu, each at every launch choice. With
+  // matvec_max_m 1..8, m = 1, 2, 3-4 and 5-8 reach the matvec kernels' NM =
+  // 1, 2, 4 and 8 instances (m = 3, 5, 6, 7 with a partial row group), and
+  // each m <= 8 also reaches the MMA tiles once max_m is below it; m > 8
+  // runs only the MMA tiles. k = 40, 48, 88 (8, 16, 24 mod 32) rule the MMA
+  // kernels out, so there m <= 8 takes the matvec kernels at any max_m (f32
+  // and bf16 only: a Q8_0 row is whole 32-element blocks).
+  const Case cases[] = {{1, 576, 576}, {3, 96, 64},    {8, 1536, 576}, {9, 576, 576},
+                        {17, 40, 96},  {64, 192, 576}, {79, 576, 1536}, {130, 200, 64},
+                        {2, 200, 64},  {6, 72, 576},   {4, 40, 96},    {2, 33, 40},
+                        {5, 72, 48},   {8, 100, 88},   {7, 20, 40}};
+  for (const DType dtype : {DType::F32, DType::BF16, DType::Q8_0}) {
+    std::uint64_t seed = 900;
+    for (const Case& c : cases) {
+      seed += 5;
+      if (dtype == DType::Q8_0 && c.k % 32 != 0) continue;
+      const MatmulCase plain = make_case(c.m, c.n, c.k, dtype, seed);
+      const FusedCase fused = make_fused_case(c.m, c.n, c.k, dtype, seed + 1000);
+      for (const int tile : {1, 2, 3}) {
+        for (const int max_m : {1, 2, 3, 4, 5, 6, 7, 8}) {
+          for (const int sgs : {1, 2, 4, 8}) {
+            gops::tuning().mma_tile = tile;
+            gops::tuning().matvec_max_m = max_m;
+            gops::tuning().matvec_simdgroups = sgs;
             INFO("tile " << tile << ", matvec_max_m " << max_m << ", simdgroups " << sgs);
-            check_random(c.m, c.n, c.k, dtype, Impl::kFast, seed += 5);
+            check_case(plain, Impl::kFast);
+            check_fused(fused, Impl::kFast);
           }
         }
       }
@@ -169,42 +252,7 @@ TEST_CASE("matmul_add and matmul_swiglu match ref:: compositions, residual alias
       std::uint64_t seed = 300;
       for (const Case& c : cases) {
         if (dtype == DType::Q8_0 && c.k % 32 != 0) continue;
-        const std::string what = std::string(label(impl)) + " " + minillm::dtype_name(dtype) +
-                                 " m=" + std::to_string(c.m) + " n=" + std::to_string(c.n) +
-                                 " k=" + std::to_string(c.k);
-        // x scaled by 1/sqrt(k), so the projections come out O(1) as they do
-        // in the model. With N(0, 1) x they are ~sqrt(k) ~ 39, and silu(g) * u
-        // multiplies g's (tolerated) matmul error by |u|; plain matmul is
-        // held to kMatmul at N(0, 1) by the tests above.
-        Tensor x = mt::random_tensor(Shape{c.m, c.k}, seed += 11);
-        const float x_scale = 1.0f / std::sqrt(static_cast<float>(c.k));
-        for (std::int64_t i = 0; i < x.numel(); ++i) x.f32()[i] *= x_scale;
-        const Tensor res = mt::random_tensor(Shape{c.m, c.n}, seed + 1);
-        const Weight w = make_weight(c.n, c.k, dtype, seed + 2);
-        const Weight w_up = make_weight(c.n, c.k, dtype, seed + 3);
-
-        Tensor xw = Tensor::empty(Shape{c.m, c.n});
-        minillm::ref::matmul(x, w.as_f32, xw);
-        Tensor add_expected = Tensor::empty(Shape{c.m, c.n});
-        minillm::ref::add(res, xw, add_expected);
-        Tensor up_xw = Tensor::empty(Shape{c.m, c.n});
-        minillm::ref::matmul(x, w_up.as_f32, up_xw);
-        Tensor swiglu_expected = Tensor::empty(Shape{c.m, c.n});
-        minillm::ref::silu_mul(xw, up_xw, swiglu_expected);
-
-        const GTensor gx = up(x), gw = up(w.stored), gwu = up(w_up.stored);
-        const GTensor h = up(res);  // residual, updated in place
-        const GTensor swiglu = zeros(Shape{c.m, c.n});
-        const GTensor scratch = zeros(Shape{c.m, c.n});
-        const GTensor scratch2 = zeros(Shape{c.m, c.n});
-        run([&](auto& d, auto& b) {
-          gops::matmul_add(d, b, gx, gw, h, h, scratch, impl);
-          gops::matmul_swiglu(d, b, gx, gw, gwu, swiglu, scratch2, impl);
-        });
-        // A matmul result feeds one more rounding (the add, or silu times up),
-        // so the matmul tolerance carries over.
-        mt::assert_allclose(h.host(), add_expected, tol::kMatmul, "matmul_add " + what);
-        mt::assert_allclose(swiglu.host(), swiglu_expected, tol::kMatmul, "matmul_swiglu " + what);
+        check_fused(make_fused_case(c.m, c.n, c.k, dtype, seed += 11), impl);
       }
     }
   }
