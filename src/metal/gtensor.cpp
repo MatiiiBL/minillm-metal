@@ -40,6 +40,12 @@ std::string GTensor::to_string() const {
 }
 
 GTensor gpu_zeros(const Device& device, const Shape& shape, DType dtype) {
+  // minillm's Q8_0 rule (Tensor::zeros and Tensor::wrap enforce it too, so
+  // host() can always wrap the result): rows are whole blocks.
+  if (dtype == DType::Q8_0 && (shape.ndim() < 1 || shape[shape.ndim() - 1] % kQ8_0Block != 0)) {
+    throw std::invalid_argument("gpu_zeros: q8_0" + shape.to_string() +
+                                " needs a last dimension that is a multiple of " + std::to_string(kQ8_0Block));
+  }
   GTensor t;
   t.shape = shape;
   t.dtype = dtype;

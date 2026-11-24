@@ -39,6 +39,14 @@ void require_weight(const char* op, const char* name, const GTensor& t) {
     fail(op, std::string(name) + " must be f32, bf16 or q8_0, got " + t.to_string());
   }
   require_rank(op, name, t, 2);
+  // minillm's Q8_0 rule: every row is a whole number of blocks. Every Q8_0
+  // kernel addresses row r at block r * (k / 32), so a partial last block
+  // would shift each row onto the next one's data. GTensor is an aggregate,
+  // so this cannot be left to the factories.
+  if (t.dtype == DType::Q8_0 && t.dim(1) % kQ8_0Block != 0) {
+    fail(op, std::string(name) + " " + t.to_string() + ": a q8_0 row must be a multiple of " +
+                 std::to_string(kQ8_0Block) + " wide");
+  }
 }
 
 void require_same_shape(const char* op, const char* an, const GTensor& a, const char* bn,
@@ -127,12 +135,15 @@ void record_naive_matmul(Device& d, Batch& b, const GTensor& x, const GTensor& w
 void record_matvec(Device& d, Batch& b, const char* kind, const GTensor& x, const GTensor& w,
                    const GTensor& out, const MatmulParams& p, const GTensor* extra) {
   const std::uint32_t nm = p.m <= 1 ? 1 : p.m <= 2 ? 2 : p.m <= 4 ? 4 : 8;
-  const std::uint32_t nsg = tuning().matvec_simdgroups > 0
-                                ? static_cast<std::uint32_t>(tuning().matvec_simdgroups)
-                                : 2;
   constexpr std::uint32_t kRowsPerSimdgroup = 4;  // kMatvecRows in matvec.metal
-  b.set_pipeline(d.kernel(std::string("matvec_") + kind + "_" + weight_suffix(w.dtype) + "_m" +
-                          std::to_string(nm)));
+  const Pipeline& pipeline = d.kernel(std::string("matvec_") + kind + "_" + weight_suffix(w.dtype) + "_m" +
+                                      std::to_string(nm));
+  // SIMD-groups per threadgroup: the knob, or 2, within [1, 32] and within
+  // what the pipeline can launch (32 * nsg threads).
+  const int max_sg = static_cast<int>(std::clamp<std::uint32_t>(pipeline.max_threads() / 32, 1, 32));
+  const auto nsg = static_cast<std::uint32_t>(
+      std::clamp(tuning().matvec_simdgroups > 0 ? tuning().matvec_simdgroups : 2, 1, max_sg));
+  b.set_pipeline(pipeline);
   bind(b, 0, x);
   bind(b, 1, w);
   bind(b, 2, out);
@@ -209,6 +220,9 @@ void embedding(Device& d, Batch& b, const GTensor& table, const GInts& ids, cons
   }
   EmbeddingParams p{u32(op, ids.n, "n_tokens"), u32(op, table.dim(1), "hidden"),
                     u32(op, table.dim(0), "vocab")};
+  // Nothing to write; and an empty out may be a view at the very end of its
+  // buffer, which Metal does not let us bind.
+  if (p.n_tokens == 0 || p.hidden == 0) return;
   // The fast kernel moves float4s; it needs hidden % 4 == 0.
   const Impl use = impl == Impl::kFast && p.hidden % 4 == 0 ? Impl::kFast : Impl::kNaive;
   b.set_pipeline(d.kernel(kernel_name(op, use, weight_suffix(table.dtype))));
@@ -373,10 +387,12 @@ void rope(Device& d, Batch& b, const GTensor& q, const GTensor* k, const GInts& 
     check(*k, "k");
     if (k->dim(2) != q.dim(2)) fail(op, "q " + q.to_string() + " and k " + k->to_string() + " head_dim differ");
   }
-  if (q.dim(0) == 0) return;
+  // head_dim 0 is a no-op, as in ref::rope (and inv_freq below would be
+  // empty, its data() null, which setBytes refuses).
+  const std::int64_t head_dim = q.dim(2);
+  if (q.dim(0) == 0 || head_dim == 0) return;
   // inv_freq exactly as minillm's reference (and transformers) computes it:
   // a float32 exponent, a float32 pow, a float32 reciprocal.
-  const std::int64_t head_dim = q.dim(2);
   std::vector<float> inv_freq(static_cast<std::size_t>(head_dim / 2));
   for (std::int64_t i = 0; i < head_dim / 2; ++i) {
     const float exponent = static_cast<float>(2 * i) / static_cast<float>(head_dim);
@@ -433,6 +449,7 @@ void attention(Device& d, Batch& b, const GTensor& q, const GTensor& k_cache,
     fail(op, "k_cache " + k_cache.to_string() + " head_dim differs from q " + q.to_string());
   }
   if (head_dim > 256) fail(op, "head_dim over 256: " + q.to_string());
+  if (n_seqs <= 0) fail(op, "k_cache " + k_cache.to_string() + " holds no sequences");
   if (q.dim(0) % n_seqs != 0) {
     fail(op, "q " + q.to_string() + " rows are not a multiple of " + std::to_string(n_seqs) + " sequences");
   }
@@ -493,29 +510,33 @@ void attention(Device& d, Batch& b, const GTensor& q, const GTensor& k_cache,
     const std::uint64_t chunk = ceil_div(ceil_div(max_keys, splits), 32) * 32;  // whole key blocks
     splits = ceil_div(max_keys, chunk);
 
-    // Split-K SIMD-groups within the threadgroup: enough to give the GPU ~256
-    // SIMD-groups of work, no more than the chunk has 32-key blocks, and
-    // within threadgroup memory.
-    std::uint64_t nsg = tuning().attention_simdgroups > 0
-                            ? static_cast<std::uint64_t>(tuning().attention_simdgroups)
-                            : ceil_div(256, groups * splits);
-    nsg = std::clamp<std::uint64_t>(nsg, 1, std::min<std::uint64_t>(ceil_div(chunk, 32), 32));
-    while (nsg > 1 && tg_bytes(static_cast<std::uint64_t>(r), nsg) > mem) --nsg;
-
-    const AttentionSplitParams sp{static_cast<std::uint32_t>(splits), static_cast<std::uint32_t>(chunk)};
-    const std::string suffix = "_hd" + std::to_string(head_dim) + "_g" + std::to_string(group);
-    Buffer partials;
-    if (splits > 1) {
-      partials = d.scratch(rows * p.n_kv_heads * splits * static_cast<std::uint64_t>(group * (head_dim + 2)) *
-                           sizeof(float));
-    }
     // V rows loaded ahead per step: 8 wins or ties at every shape in the
     // sweep (docs/roofline.md); the multi-row variants exist with 8 only.
     int vb = tuning().attention_vblock == 1 || tuning().attention_vblock == 4 || tuning().attention_vblock == 8
                  ? tuning().attention_vblock
                  : 8;
     if (r > 1) vb = 8;
-    b.set_pipeline(d.kernel("attention_fast" + suffix + "_vb" + std::to_string(vb) + "_r" + std::to_string(r)));
+    const std::string suffix = "_hd" + std::to_string(head_dim) + "_g" + std::to_string(group);
+    const Pipeline& pipeline =
+        d.kernel("attention_fast" + suffix + "_vb" + std::to_string(vb) + "_r" + std::to_string(r));
+
+    // Split-K SIMD-groups within the threadgroup: enough to give the GPU ~256
+    // SIMD-groups of work, no more than the chunk has 32-key blocks, no more
+    // than the pipeline can launch, and within threadgroup memory.
+    std::uint64_t nsg = tuning().attention_simdgroups > 0
+                            ? static_cast<std::uint64_t>(tuning().attention_simdgroups)
+                            : ceil_div(256, groups * splits);
+    const std::uint64_t max_sg = std::clamp<std::uint64_t>(pipeline.max_threads() / 32, 1, 32);
+    nsg = std::clamp<std::uint64_t>(nsg, 1, std::min<std::uint64_t>(ceil_div(chunk, 32), max_sg));
+    while (nsg > 1 && tg_bytes(static_cast<std::uint64_t>(r), nsg) > mem) --nsg;
+
+    const AttentionSplitParams sp{static_cast<std::uint32_t>(splits), static_cast<std::uint32_t>(chunk)};
+    Buffer partials;
+    if (splits > 1) {
+      partials = d.scratch(rows * p.n_kv_heads * splits * static_cast<std::uint64_t>(group * (head_dim + 2)) *
+                           sizeof(float));
+    }
+    b.set_pipeline(pipeline);
     bind(b, 0, q);
     bind(b, 1, k_cache);
     bind(b, 2, v_cache);

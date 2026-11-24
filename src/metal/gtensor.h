@@ -43,7 +43,9 @@ struct GTensor {
   std::string to_string() const;
 };
 
-/// A zero-filled F32/BF16/Q8_0 tensor in a buffer of its own.
+/// A zero-filled F32/BF16/Q8_0 tensor in a buffer of its own. Throws
+/// std::invalid_argument for a Q8_0 shape whose last dimension is not a
+/// multiple of 32 (minillm's rule).
 GTensor gpu_zeros(const Device& device, const Shape& shape, DType dtype = DType::F32);
 /// A copy of a contiguous minillm::Tensor (any dtype) in a buffer of its own.
 GTensor gpu_upload(const Device& device, const Tensor& t);

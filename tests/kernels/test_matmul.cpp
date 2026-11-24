@@ -210,6 +210,46 @@ TEST_CASE("matmul_add and matmul_swiglu match ref:: compositions, residual alias
   }
 }
 
+TEST_CASE("an out-of-range matvec_simdgroups is bounded, never a dispatch that silently computes nothing") {
+  // Over 32 SIMD-groups (1024 threads) a threadgroup exceeds every matvec
+  // pipeline's limit; Metal then skips the kernel without an error and the
+  // output keeps whatever it held (zeros here).
+  TuningGuard guard;
+  for (const int sgs : {33, 64, 1000, -3}) {
+    gops::tuning().matvec_simdgroups = sgs;
+    std::uint64_t seed = 950;
+    for (const DType dtype : {DType::F32, DType::BF16, DType::Q8_0}) {
+      for (const std::int64_t m : {1, 4}) {
+        INFO("matvec_simdgroups " << sgs);
+        check_random(m, 576, 576, dtype, Impl::kFast, seed += 5);
+      }
+    }
+  }
+}
+
+TEST_CASE("a q8_0 weight whose rows are not whole blocks is refused, not misread") {
+  // minillm's rule: a Q8_0 tensor's last dimension is a multiple of 32.
+  CHECK_THROWS_AS(zeros(Shape{2, 48}, DType::Q8_0), std::invalid_argument);
+  // GTensor is an aggregate, so such a weight can still reach the launchers:
+  // 2 rows of 48 are 3 whole blocks of bytes, but row 1 would be read from
+  // block 1, the second half of row 0.
+  GTensor w;
+  w.buffer = device().alloc(minillm::dtype_nbytes(DType::Q8_0, 96));
+  w.shape = Shape{2, 48};
+  w.dtype = DType::Q8_0;
+  const GTensor x = zeros(Shape{1, 48});
+  const GTensor out = zeros(Shape{1, 2});
+  const GTensor scratch = zeros(Shape{1, 2});
+  for (const Impl impl : kImpls) {
+    minillm::metal::Batch b = device().batch();
+    Device& d = device();
+    CHECK_THROWS_AS(gops::matmul(d, b, x, w, out, impl), std::invalid_argument);
+    CHECK_THROWS_AS(gops::matmul_add(d, b, x, w, out, out, scratch, impl), std::invalid_argument);
+    CHECK_THROWS_AS(gops::matmul_swiglu(d, b, x, w, w, out, scratch, impl), std::invalid_argument);
+    CHECK(b.dispatches() == 0);
+  }
+}
+
 TEST_CASE("matmul validates shapes and dtypes before recording anything") {
   const GTensor x = zeros(Shape{2, 64});
   const GTensor w = zeros(Shape{32, 64});

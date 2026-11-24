@@ -161,6 +161,19 @@ TEST_CASE("attention matches torch on the golden data") {
   }
 }
 
+TEST_CASE("attention refuses a batched cache of zero sequences before dividing by it") {
+  minillm::metal::Device& d = device();
+  for (const Impl impl : kImpls) {
+    minillm::metal::Batch b = d.batch();
+    const GTensor kv = zeros(Shape{0, 6, 2, 8});
+    CHECK_THROWS_AS(gops::attention(d, b, zeros(Shape{0, 4, 8}), kv, kv, 0, 1.0f, zeros(Shape{0, 4, 8}), impl),
+                    std::invalid_argument);
+    CHECK_THROWS_AS(gops::attention(d, b, zeros(Shape{4, 4, 8}), kv, kv, 0, 1.0f, zeros(Shape{4, 4, 8}), impl),
+                    std::invalid_argument);
+    CHECK(b.dispatches() == 0);
+  }
+}
+
 TEST_CASE("attention validates its arguments") {
   minillm::metal::Device& d = device();
   minillm::metal::Batch b = d.batch();

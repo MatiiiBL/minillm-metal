@@ -53,6 +53,10 @@ void rope_store_kv(Device& d, Batch& b, const GTensor& qkv, const GTensor& q_out
                  ") do not fit a cache of " + std::to_string(max_seq));
   }
   if (!(theta > 0.0f)) fail(op, "theta must be positive");
+  // Nothing to rotate or store. (With hd 0, inv_freq would also be empty and
+  // its data() null, which setBytes refuses; with no rows, the views may sit
+  // at the very end of their buffers, which cannot be bound.)
+  if (hd == 0 || n_seqs == 0 || hq + 2 * hk == 0) return;
   std::vector<float> inv_freq(static_cast<std::size_t>(hd / 2));
   for (std::int64_t i = 0; i < hd / 2; ++i) {
     const float exponent = static_cast<float>(2 * i) / static_cast<float>(hd);

@@ -11,6 +11,7 @@
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 
 #include "metal/device.h"
@@ -222,9 +223,32 @@ struct Batch::Impl {
   bool waited = false;
   std::size_t dispatches = 0;
 
+  // The pipeline set last; dispatches are checked against its limit.
+  std::string pipeline_name;
+  std::uint64_t pipeline_max_threads = 0;  // 0: no pipeline set yet
+
   id<MTLComputeCommandEncoder> recording() const {
     if (encoder == nil) throw Error("Batch: recording into a committed batch");
     return encoder;
+  }
+
+  /// Outside the debug layer Metal does not reject a threadgroup larger than
+  /// the pipeline's maxTotalThreadsPerThreadgroup: the command buffer
+  /// completes without an error and the kernel never runs, leaving its
+  /// outputs as they were. So refuse it here, and before the empty-grid skip,
+  /// so that a bad launch choice fails even when the grid is empty.
+  void check_group(const char* what, Size3 group_size) const {
+    if (pipeline_max_threads == 0) throw Error(std::string("Batch::") + what + ": no pipeline set");
+    if (group_size.x == 0 || group_size.y == 0 || group_size.z == 0) {
+      throw std::invalid_argument(std::string("Batch::") + what + ": pipeline '" + pipeline_name +
+                                  "': a threadgroup extent is zero");
+    }
+    const std::uint64_t threads = group_size.x * group_size.y * group_size.z;
+    if (threads > pipeline_max_threads) {
+      throw std::invalid_argument(std::string("Batch::") + what + ": pipeline '" + pipeline_name + "': " +
+                                  std::to_string(threads) + " threads per threadgroup is over its " +
+                                  std::to_string(pipeline_max_threads) + " (maxTotalThreadsPerThreadgroup)");
+    }
   }
 };
 
@@ -253,15 +277,25 @@ Batch& Batch::operator=(Batch&&) noexcept = default;
 void Batch::set_pipeline(const Pipeline& pipeline) {
   if (pipeline.empty()) throw Error("Batch::set_pipeline: empty pipeline");
   [impl_->recording() setComputePipelineState:pipeline.impl_->state];
+  impl_->pipeline_name = pipeline.impl_->name;
+  impl_->pipeline_max_threads = pipeline.impl_->state.maxTotalThreadsPerThreadgroup;
 }
 
 void Batch::set_buffer(std::uint32_t index, const Buffer& buffer, std::size_t offset) {
   if (buffer.empty()) throw Error("Batch::set_buffer: empty buffer at index " + std::to_string(index));
-  if (offset > buffer.size()) throw Error("Batch::set_buffer: offset past the end of the buffer");
+  // Metal requires offset < length (the debug layer asserts it), so not even
+  // a zero-byte view at the very end of a buffer can be bound.
+  if (offset >= buffer.size()) {
+    throw Error("Batch::set_buffer: offset " + std::to_string(offset) + " at index " + std::to_string(index) +
+                " is not inside the buffer's " + std::to_string(buffer.size()) + " bytes");
+  }
   [impl_->recording() setBuffer:buffer.impl_->buffer offset:offset atIndex:index];
 }
 
 void Batch::set_bytes(std::uint32_t index, const void* data, std::size_t bytes) {
+  // Metal requires non-nil bytes even for a length of 0 (the debug layer
+  // asserts it).
+  if (data == nullptr) throw Error("Batch::set_bytes: null data at index " + std::to_string(index));
   if (bytes > 4096) throw Error("Batch::set_bytes: " + std::to_string(bytes) + " bytes is over Metal's 4 KiB");
   [impl_->recording() setBytes:data length:bytes atIndex:index];
 }
@@ -272,6 +306,7 @@ void Batch::set_threadgroup_memory(std::uint32_t index, std::size_t bytes) {
 }
 
 void Batch::dispatch_groups(Size3 groups, Size3 group_size) {
+  impl_->check_group("dispatch_groups", group_size);
   if (groups.x == 0 || groups.y == 0 || groups.z == 0) return;
   [impl_->recording() dispatchThreadgroups:MTLSizeMake(groups.x, groups.y, groups.z)
                      threadsPerThreadgroup:MTLSizeMake(group_size.x, group_size.y, group_size.z)];
@@ -279,6 +314,7 @@ void Batch::dispatch_groups(Size3 groups, Size3 group_size) {
 }
 
 void Batch::dispatch_threads(Size3 threads, Size3 group_size) {
+  impl_->check_group("dispatch_threads", group_size);
   if (threads.x == 0 || threads.y == 0 || threads.z == 0) return;
   [impl_->recording() dispatchThreads:MTLSizeMake(threads.x, threads.y, threads.z)
                 threadsPerThreadgroup:MTLSizeMake(group_size.x, group_size.y, group_size.z)];

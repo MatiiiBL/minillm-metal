@@ -134,6 +134,31 @@ TEST_CASE("embedding matches torch on the golden data") {
   }
 }
 
+TEST_CASE("embedding refuses a q8_0 table whose rows are not whole blocks, and binds nothing for zero ids") {
+  minillm::metal::Device& d = device();
+  // A hand-built table (GTensor is an aggregate; gpu_zeros refuses this
+  // shape): 10 rows of 48 are 15 whole blocks of bytes, but row r would be
+  // read from block r * (48 / 32) = r, overlapping row r - 1.
+  GTensor table;
+  table.buffer = d.alloc(minillm::dtype_nbytes(DType::Q8_0, 10 * 48));
+  table.shape = Shape{10, 48};
+  table.dtype = DType::Q8_0;
+  const std::vector<std::int32_t> ids = {1, 2};
+  const GInts gids = ints(ids);
+  // Zero ids into a zero-row view at the very end of its buffer: its offset
+  // equals the buffer's length, which Metal does not let us bind.
+  const GTensor small = zeros(Shape{10, 8});
+  const GInts none = ints(std::vector<std::int32_t>{});
+  const GTensor tail = zeros(Shape{4, 8}).rows(4, 0);
+  for (const Impl impl : kImpls) {
+    minillm::metal::Batch b = d.batch();
+    CHECK_THROWS_AS(gops::embedding(d, b, table, gids, zeros(Shape{2, 48}), impl), std::invalid_argument);
+    CHECK_NOTHROW(gops::embedding(d, b, small, none, tail, impl));
+    CHECK(b.dispatches() == 0);
+    b.run();
+  }
+}
+
 TEST_CASE("elementwise ops validate shapes") {
   minillm::metal::Device& d = device();
   minillm::metal::Batch b = d.batch();

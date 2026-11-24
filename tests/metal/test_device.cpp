@@ -4,6 +4,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -104,6 +105,37 @@ TEST_CASE("a committed batch refuses further recording") {
   b.run();
   CHECK_THROWS_AS(b.set_pipeline(d.kernel("harness_axpy")), Error);
   CHECK_THROWS_AS(b.commit(), Error);
+}
+
+TEST_CASE("a batch refuses what Metal rejects or silently skips: an offset at the end, null bytes, an oversized threadgroup") {
+  Device& d = device();
+  const Buffer buf = d.alloc(64);
+  Batch b = d.batch();
+  // Metal requires offset < length: the last word binds, the end does not.
+  b.set_buffer(0, buf, 60);
+  CHECK_THROWS_AS(b.set_buffer(0, buf, 64), Error);
+  // setBytes refuses nil even for 0 bytes.
+  CHECK_THROWS_AS(b.set_bytes(1, nullptr, 0), Error);
+  // A threadgroup over the pipeline's maxTotalThreadsPerThreadgroup runs no
+  // kernel at all outside the debug layer, and the command buffer still
+  // completes: it must throw, naming the pipeline, even on an empty grid.
+  const auto& p = d.kernel("harness_axpy");
+  b.set_pipeline(p);
+  const std::uint64_t max = p.max_threads();
+  CHECK_THROWS_AS(b.dispatch_groups(Size3{1, 1, 1}, Size3{max + 32, 1, 1}), std::invalid_argument);
+  CHECK_THROWS_AS(b.dispatch_groups(Size3{1, 1, 1}, Size3{max, 2, 1}), std::invalid_argument);
+  CHECK_THROWS_AS(b.dispatch_threads(Size3{max + 32, 1, 1}, Size3{max + 32, 1, 1}), std::invalid_argument);
+  CHECK_THROWS_AS(b.dispatch_groups(Size3{0, 1, 1}, Size3{max + 32, 1, 1}), std::invalid_argument);
+  CHECK_THROWS_AS(b.dispatch_threads(Size3{1, 1, 1}, Size3{0, 1, 1}), std::invalid_argument);
+  try {
+    b.dispatch_groups(Size3{1, 1, 1}, Size3{max + 32, 1, 1});
+    FAIL("an oversized threadgroup was recorded");
+  } catch (const std::invalid_argument& e) {
+    CHECK(std::string(e.what()).find("harness_axpy") != std::string::npos);
+  }
+  CHECK(b.dispatches() == 0);
+  // The limit itself is fine.
+  b.dispatch_groups(Size3{0, 1, 1}, Size3{max, 1, 1});
 }
 
 TEST_CASE("build info names a commit for this repo and for minillm") {

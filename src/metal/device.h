@@ -163,8 +163,10 @@ class Batch {
   Batch& operator=(const Batch&) = delete;
 
   void set_pipeline(const Pipeline& pipeline);
+  /// Throws Error unless offset < buffer.size(), Metal's own rule.
   void set_buffer(std::uint32_t index, const Buffer& buffer, std::size_t offset = 0);
-  /// Small constant data (setBytes; Metal's limit is 4 KiB).
+  /// Small constant data (setBytes; Metal's limit is 4 KiB). Throws Error if
+  /// data is null, which Metal forbids even for 0 bytes.
   void set_bytes(std::uint32_t index, const void* data, std::size_t bytes);
   template <class T>
   void set_value(std::uint32_t index, const T& value) {
@@ -175,6 +177,10 @@ class Batch {
   void set_threadgroup_memory(std::uint32_t index, std::size_t bytes);
 
   /// dispatchThreadgroups: `groups` threadgroups of `group_size` threads.
+  /// Both dispatch calls throw std::invalid_argument, naming the pipeline,
+  /// if group_size has a zero extent or more threads than the pipeline's
+  /// max_threads() (outside the debug layer Metal would silently skip the
+  /// kernel), and Error if no pipeline is set. An empty grid records nothing.
   void dispatch_groups(Size3 groups, Size3 group_size);
   /// dispatchThreads: exactly `threads` threads (partial edge groups allowed).
   void dispatch_threads(Size3 threads, Size3 group_size);

@@ -13,6 +13,7 @@
 #include "common/oracle.h"
 #include "common/random.h"
 #include "common/tolerances.h"
+#include "metal/model_ops.h"
 #include "minillm/ops.h"
 #include "support/gpu.h"
 
@@ -100,6 +101,37 @@ TEST_CASE("rope matches torch on the golden data") {
       mt::assert_allclose(gk.host(), k_out, mt::rope_tolerance(max_pos), what + " k");
     }
   }
+}
+
+TEST_CASE("rope and rope_store_kv with head_dim 0 are no-ops, as ref::rope is") {
+  // head_dim 0 is even, so it passes validation; ref::rope does nothing with
+  // it. The launchers must not bind inv_freq's null data (setBytes refuses
+  // nil, and the debug layer aborts on it).
+  Tensor q = Tensor::zeros(Shape{2, 3, 0});
+  Tensor k = Tensor::zeros(Shape{2, 1, 0});
+  const std::vector<std::int64_t> pos64 = {0, 1};
+  minillm::ref::rope(q, &k, pos64, 10000.0f);
+  minillm::metal::Device& d = device();
+  const std::vector<std::int32_t> pos = {0, 1};
+  const GInts gpos = ints(pos);
+  for (const Impl impl : kImpls) {
+    minillm::metal::Batch b = d.batch();
+    const GTensor gq = zeros(Shape{2, 3, 0});
+    const GTensor gk = zeros(Shape{2, 1, 0});
+    CHECK_NOTHROW(gops::rope(d, b, gq, &gk, gpos, 10000.0f, impl));
+    CHECK_NOTHROW(gops::rope(d, b, gq, nullptr, gpos, 10000.0f, impl));
+    CHECK(b.dispatches() == 0);
+    b.run();
+  }
+  // The forward pass's fused form: 2 tokens of 3 q heads and 1 KV head.
+  minillm::metal::Batch b = d.batch();
+  const GTensor qkv = zeros(Shape{2, 0});
+  const GTensor q_out = zeros(Shape{2, 3, 0});
+  const GTensor k_cache = zeros(Shape{1, 4, 1, 0});
+  const GTensor v_cache = zeros(Shape{1, 4, 1, 0});
+  CHECK_NOTHROW(gops::rope_store_kv(d, b, qkv, q_out, k_cache, v_cache, 2, 0, 10000.0f));
+  CHECK(b.dispatches() == 0);
+  b.run();
 }
 
 TEST_CASE("rope validates its arguments") {
