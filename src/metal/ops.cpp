@@ -459,27 +459,49 @@ void attention(Device& d, Batch& b, const GTensor& q, const GTensor& k_cache,
   const bool fast_ok = (head_dim == 32 || head_dim == 64 || head_dim == 128) &&
                        (group == 1 || group == 2 || group == 3 || group == 4 || group == 8);
   if (impl == Impl::kFast && fast_ok) {
-    // Split-K SIMD-groups: enough to give the GPU ~256 SIMD-groups of work,
-    // no more than the chunk has 32-key blocks, and within threadgroup memory.
     const std::uint64_t rows = p.n_seqs * p.n_tokens;
-    const std::uint64_t groups = rows * p.n_kv_heads;
-    const std::uint64_t shared_q = static_cast<std::uint64_t>(group * head_dim) * sizeof(float);
-    const std::uint64_t per_sg = static_cast<std::uint64_t>(group * (head_dim + 2)) * sizeof(float);
-    const std::uint64_t mem_cap = (d.max_threadgroup_memory_bytes() - shared_q) / per_sg;
-    std::uint64_t nsg = tuning().attention_simdgroups > 0
-                            ? static_cast<std::uint64_t>(tuning().attention_simdgroups)
-                            : ceil_div(256, groups);
+    const std::uint64_t max_keys = p.start_pos + p.n_tokens;
+    const std::uint64_t mem = d.max_threadgroup_memory_bytes();
+    // Threadgroup memory for R rows and nsg SIMD-groups: q for R * G
+    // channels, plus one (m, l, acc) partial per SIMD-group and channel.
+    const auto tg_bytes = [&](std::uint64_t r, std::uint64_t nsg) {
+      const std::uint64_t channels = r * static_cast<std::uint64_t>(group);
+      return (channels * static_cast<std::uint64_t>(head_dim) + nsg * channels * static_cast<std::uint64_t>(head_dim + 2)) *
+             sizeof(float);
+    };
+
+    // Query rows per threadgroup (R): several rows of a sequence share every
+    // K/V load. Measured (docs/roofline.md): R = 2 is 5-6% faster than R = 1
+    // in prefill, R = 4 is 21-38% slower; each extra row costs a shuffle and
+    // an FMA chain per key, and those, not K/V traffic, bound this kernel.
+    // R > 1 only without a cross-threadgroup split, within threadgroup memory.
+    int r = tuning().attention_rows == 1 || tuning().attention_rows == 2 || tuning().attention_rows == 4
+                ? tuning().attention_rows
+                : (p.n_tokens >= 16 ? 2 : 1);
+    while (r > 1 && (tg_bytes(static_cast<std::uint64_t>(r), 1) > mem || p.n_tokens < static_cast<std::uint64_t>(r))) r /= 2;
+    const std::uint64_t row_groups = p.n_seqs * ceil_div(p.n_tokens, static_cast<std::uint64_t>(r));
+    const std::uint64_t groups = row_groups * p.n_kv_heads;
+
     // Split-K across threadgroups (flash-decoding) when there are too few
-    // (row, KV head) pairs to occupy the GPU's cores: enough splits for ~40
-    // threadgroups, each with at least 64 keys.
+    // (row group, KV head) pairs to occupy the GPU's cores: enough splits for
+    // ~40 threadgroups, each with at least 64 keys. Only for R = 1.
     std::uint64_t splits = tuning().attention_splits > 0 ? static_cast<std::uint64_t>(tuning().attention_splits)
                                                          : ceil_div(40, groups);
-    splits = std::clamp<std::uint64_t>(splits, 1, std::max<std::uint64_t>(1, ceil_div(p.start_pos + p.n_tokens, 64)));
+    splits = std::clamp<std::uint64_t>(splits, 1, std::max<std::uint64_t>(1, ceil_div(max_keys, 64)));
     splits = std::min<std::uint64_t>(splits, 64);
-    const std::uint64_t max_keys = p.start_pos + p.n_tokens;
+    if (r > 1) splits = 1;
     const std::uint64_t chunk = ceil_div(ceil_div(max_keys, splits), 32) * 32;  // whole key blocks
     splits = ceil_div(max_keys, chunk);
-    nsg = std::clamp<std::uint64_t>(nsg, 1, std::min<std::uint64_t>({ceil_div(chunk, 32), 32, mem_cap}));
+
+    // Split-K SIMD-groups within the threadgroup: enough to give the GPU ~256
+    // SIMD-groups of work, no more than the chunk has 32-key blocks, and
+    // within threadgroup memory.
+    std::uint64_t nsg = tuning().attention_simdgroups > 0
+                            ? static_cast<std::uint64_t>(tuning().attention_simdgroups)
+                            : ceil_div(256, groups * splits);
+    nsg = std::clamp<std::uint64_t>(nsg, 1, std::min<std::uint64_t>(ceil_div(chunk, 32), 32));
+    while (nsg > 1 && tg_bytes(static_cast<std::uint64_t>(r), nsg) > mem) --nsg;
+
     const AttentionSplitParams sp{static_cast<std::uint32_t>(splits), static_cast<std::uint32_t>(chunk)};
     const std::string suffix = "_hd" + std::to_string(head_dim) + "_g" + std::to_string(group);
     Buffer partials;
@@ -487,10 +509,13 @@ void attention(Device& d, Batch& b, const GTensor& q, const GTensor& k_cache,
       partials = d.scratch(rows * p.n_kv_heads * splits * static_cast<std::uint64_t>(group * (head_dim + 2)) *
                            sizeof(float));
     }
-    const int vb = tuning().attention_vblock == 1 || tuning().attention_vblock == 4 || tuning().attention_vblock == 8
-                       ? tuning().attention_vblock
-                       : 8;  // the sweep in docs/roofline.md: 8 wins or ties at every shape
-    b.set_pipeline(d.kernel("attention_fast" + suffix + "_vb" + std::to_string(vb)));
+    // V rows loaded ahead per step: 8 wins or ties at every shape in the
+    // sweep (docs/roofline.md); the multi-row variants exist with 8 only.
+    int vb = tuning().attention_vblock == 1 || tuning().attention_vblock == 4 || tuning().attention_vblock == 8
+                 ? tuning().attention_vblock
+                 : 8;
+    if (r > 1) vb = 8;
+    b.set_pipeline(d.kernel("attention_fast" + suffix + "_vb" + std::to_string(vb) + "_r" + std::to_string(r)));
     bind(b, 0, q);
     bind(b, 1, k_cache);
     bind(b, 2, v_cache);
@@ -502,8 +527,8 @@ void attention(Device& d, Batch& b, const GTensor& q, const GTensor& k_cache,
     } else {
       bind(b, 6, out);  // not written when there is one split
     }
-    b.set_threadgroup_memory(0, shared_q + nsg * per_sg);
-    b.dispatch_groups({p.n_kv_heads, rows, splits}, {32 * nsg, 1, 1});
+    b.set_threadgroup_memory(0, tg_bytes(static_cast<std::uint64_t>(r), nsg));
+    b.dispatch_groups({p.n_kv_heads, row_groups, splits}, {32 * nsg, 1, 1});
     if (splits > 1) {
       b.set_pipeline(d.kernel("attention_combine" + suffix));
       b.set_buffer(0, partials);

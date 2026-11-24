@@ -84,17 +84,22 @@ TEST_CASE("fast attention is correct at every split-K width, within and across t
   const gops::Tuning saved = gops::tuning();
   const Case cases[] = {{1, 9, 3, 64, 299, 300, 1.0f}, {1, 9, 3, 64, 0, 1, 1.0f},
                         {6, 9, 3, 64, 40, 50, 4.0f},   {1, 8, 1, 32, 95, 96, 1.0f},
-                        {2, 9, 3, 128, 70, 72, 1.0f},  {40, 9, 3, 64, 0, 40, 1.0f}};
-  for (const int vb : {1, 4, 8}) {
-    for (const int splits : {0, 1, 2, 5, 64}) {
-      for (const int nsg : {1, 2, 3, 8, 32}) {
-        gops::tuning().attention_simdgroups = nsg;
-        gops::tuning().attention_splits = splits;
-        gops::tuning().attention_vblock = vb;
-        std::uint64_t seed = 70;
-        for (const Case& c : cases) {
-          INFO("attention_simdgroups " << nsg << ", attention_splits " << splits << ", attention_vblock " << vb);
-          check_random(c, Impl::kFast, seed += 3);
+                        {2, 9, 3, 128, 70, 72, 1.0f},  {40, 9, 3, 64, 0, 40, 1.0f},
+                        {33, 9, 3, 64, 5, 38, 2.0f},   {7, 8, 1, 32, 3, 10, 1.0f}};
+  for (const int rows : {1, 2, 4}) {
+    for (const int vb : {1, 4, 8}) {
+      for (const int splits : {0, 1, 2, 5, 64}) {
+        for (const int nsg : {1, 2, 3, 8, 32}) {
+          gops::tuning().attention_simdgroups = nsg;
+          gops::tuning().attention_splits = splits;
+          gops::tuning().attention_vblock = vb;
+          gops::tuning().attention_rows = rows;
+          std::uint64_t seed = 70;
+          for (const Case& c : cases) {
+            INFO("attention_simdgroups " << nsg << ", attention_splits " << splits << ", attention_vblock " << vb
+                                         << ", attention_rows " << rows);
+            check_random(c, Impl::kFast, seed += 3);
+          }
         }
       }
     }
@@ -103,8 +108,15 @@ TEST_CASE("fast attention is correct at every split-K width, within and across t
 }
 
 TEST_CASE("batched attention: each sequence reads only its own cache") {
-  const std::int64_t n_seqs = 3, n = 4, hq = 9, hk = 3, hd = 64, start = 5, max_seq = 16;
+  // n = 5 is not a multiple of 2 or 4, so with several rows per threadgroup
+  // the last group of each sequence is partial.
+  const std::int64_t n_seqs = 3, n = 5, hq = 9, hk = 3, hd = 64, start = 5, max_seq = 16;
   const float scale = 0.125f;
+  namespace gops = minillm::metal::ops;
+  const gops::Tuning saved = gops::tuning();
+  for (const int rows : {1, 2, 4}) {
+  gops::tuning().attention_rows = rows;
+  INFO("attention_rows " << rows);
   for (const Impl impl : kImpls) {
     const Tensor q = mt::random_tensor(Shape{n_seqs * n, hq, hd}, 41);
     const Tensor k = mt::random_tensor(Shape{n_seqs, max_seq, hk, hd}, 42);
@@ -124,6 +136,8 @@ TEST_CASE("batched attention: each sequence reads only its own cache") {
                               std::to_string(s));
     }
   }
+  }
+  gops::tuning() = saved;
 }
 
 TEST_CASE("attention matches torch on the golden data") {

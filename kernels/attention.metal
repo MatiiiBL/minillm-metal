@@ -27,7 +27,7 @@
 // Instantiated for head_dim 32, 64, 128 and G in {1, 2, 3, 4, 8}; anything
 // else uses the naive kernel.
 
-template <uint HD, uint G, uint VB>
+template <uint HD, uint G, uint VB, uint R>
 kernel void attention_fast(device const float* q [[buffer(0)]],
                            device const float* k [[buffer(1)]],
                            device const float* v [[buffer(2)]],
@@ -42,64 +42,86 @@ kernel void attention_fast(device const float* q [[buffer(0)]],
                            uint sg [[simdgroup_index_in_threadgroup]],
                            uint n_sg [[simdgroups_per_threadgroup]],
                            uint lane [[thread_index_in_simdgroup]]) {
+  // A threadgroup owns R consecutive query rows t0 .. t0 + R - 1 of one
+  // sequence and one KV head, i.e. C = R * G (row, query head) channels,
+  // channel c = i * G + g. Every K and V element it loads feeds all C of
+  // them: in prefill the rows of one sequence read the same keys, so R rows
+  // per threadgroup cut the K/V traffic (served from L2) R-fold.
+  constexpr uint C = R * G;
   constexpr uint DPL = HD / 32;  // output dims per lane
-  constexpr uint PART = HD + 2;  // per (SIMD-group, head) partial: m, l, acc[HD]
+  constexpr uint PART = HD + 2;  // per (SIMD-group, channel) partial: m, l, acc[HD]
   const uint n_threads = tg_size.x;
   const uint h_kv = tg.x;
-  const uint row = tg.y;  // s * n_tokens + t
-  const uint s = row / p.n_tokens;
-  const uint t = row % p.n_tokens;
-  const uint n_keys = p.start_pos + t + 1;
+  const uint groups_per_seq = (p.n_tokens + R - 1) / R;
+  const uint s = tg.y / groups_per_seq;
+  const uint t0 = (tg.y % groups_per_seq) * R;
   const uint split = tg.z;
+  // Keys this threadgroup visits: up to the last valid row's limit.
+  const uint t_last = min(t0 + R, p.n_tokens) - 1;
   const uint k_begin = split * sp.chunk;
-  const uint k_end = min(n_keys, k_begin + sp.chunk);
+  const uint k_end = min(p.start_pos + t_last + 1, k_begin + sp.chunk);
   const uint kv_row = p.n_kv_heads * HD;
   device const float* kbase = k + ulong(s) * p.kv_seq_stride + h_kv * HD;
   device const float* vbase = v + ulong(s) * p.kv_seq_stride + h_kv * HD;
 
-  threadgroup float* qs = shmem;               // [G][HD]
-  threadgroup float* part = shmem + G * HD;    // [NSG][G][PART]
-  for (uint idx = tid; idx < G * HD; idx += n_threads) {
-    qs[idx] = q[(ulong(row) * p.n_q_heads + h_kv * G) * HD + idx];
+  threadgroup float* qs = shmem;               // [C][HD]
+  threadgroup float* part = shmem + C * HD;    // [NSG][C][PART]
+  for (uint idx = tid; idx < C * HD; idx += n_threads) {
+    const uint i = idx / (G * HD);
+    const uint t = t0 + i;
+    qs[idx] = t < p.n_tokens
+                  ? q[((ulong(s) * p.n_tokens + t) * p.n_q_heads + h_kv * G) * HD + idx % (G * HD)]
+                  : 0.0f;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  float m[G], l[G], acc[G][DPL];
-  for (uint g = 0; g < G; ++g) {
-    m[g] = -INFINITY;
-    l[g] = 0.0f;
-    for (uint d = 0; d < DPL; ++d) acc[g][d] = 0.0f;
+  // Row i sees keys [0, limit[i]): causal, and nothing for a row past the
+  // sequence's end (the last group of a sequence may be partial).
+  uint limit[R];
+#pragma clang loop unroll(full)
+  for (uint i = 0; i < R; ++i) limit[i] = t0 + i < p.n_tokens ? min(p.start_pos + t0 + i + 1, k_end) : 0;
+
+  float m[C], l[C], acc[C][DPL];
+#pragma clang loop unroll(full)
+  for (uint c = 0; c < C; ++c) {
+    m[c] = -INFINITY;
+    l[c] = 0.0f;
+#pragma clang loop unroll(full)
+    for (uint d = 0; d < DPL; ++d) acc[c][d] = 0.0f;
   }
 
   for (uint base = k_begin + sg * 32; base < k_end; base += n_sg * 32) {
     const uint j = base + lane;
-    const bool valid = j < k_end;
-    // Scores of this lane's key (an invalid lane reads key `base`, which is
-    // always valid, and then ignores the result).
-    device const float4* kj = (device const float4*)(kbase + ulong(valid ? j : base) * kv_row);
+    // Scores of this lane's key (a lane past the block reads key `base`,
+    // which exists, and ignores the result).
+    device const float4* kj = (device const float4*)(kbase + ulong(j < k_end ? j : base) * kv_row);
     // (Not force-unrolled: unrolling the 16-step d4 loop measured 2x slower
     // in prefill, from register pressure.)
-    float sc[G];
-    for (uint g = 0; g < G; ++g) sc[g] = 0.0f;
+    float sc[C];
+    for (uint c = 0; c < C; ++c) sc[c] = 0.0f;
     for (uint d4 = 0; d4 < HD / 4; ++d4) {
       const float4 kv4 = kj[d4];
-      for (uint g = 0; g < G; ++g) sc[g] += dot(kv4, ((threadgroup const float4*)(qs + g * HD))[d4]);
+      for (uint c = 0; c < C; ++c) sc[c] += dot(kv4, ((threadgroup const float4*)(qs + c * HD))[d4]);
     }
-    for (uint g = 0; g < G; ++g) {
-      const float score = valid ? sc[g] * p.scale : -INFINITY;
-      const float m_new = max(m[g], simd_max(score));  // finite: key `base` is valid
-      const float correction = exp(m[g] - m_new);      // exp(-inf) = 0 on the first block
+#pragma clang loop unroll(full)
+    for (uint c = 0; c < C; ++c) {
+      const bool valid = j < limit[c / G];
+      const float score = valid ? sc[c] * p.scale : -INFINITY;
+      const float m_new = max(m[c], simd_max(score));
+      // m_new is -inf only while this row has seen no key at all (a later
+      // SIMD-group's first block can be wholly in a short row's future).
+      const float correction = m_new == -INFINITY ? 1.0f : exp(m[c] - m_new);
       const float pj = valid ? exp(score - m_new) : 0.0f;
-      l[g] = l[g] * correction + simd_sum(pj);
-      for (uint d = 0; d < DPL; ++d) acc[g][d] *= correction;
-      m[g] = m_new;
-      sc[g] = pj;
+      l[c] = l[c] * correction + simd_sum(pj);
+#pragma clang loop unroll(full)
+      for (uint d = 0; d < DPL; ++d) acc[c][d] *= correction;
+      m[c] = m_new;
+      sc[c] = pj;
     }
     // V rows VB at a time: the VB loads are issued before the FMAs that need
     // them, so their latencies overlap instead of adding up (a key past the
     // block reads row `base`, which exists, and gets probability 0 from its
-    // lane). Deep batches help a decode step, which has few SIMD-groups to
-    // hide latency with; they cost registers, hence occupancy, in prefill.
+    // lane).
     const uint n_block = min(32u, k_end - base);
     for (uint j0 = 0; j0 < n_block; j0 += VB) {
       float vv[VB][DPL];
@@ -113,45 +135,51 @@ kernel void attention_fast(device const float* q [[buffer(0)]],
 #pragma clang loop unroll(full)
       for (uint u = 0; u < VB; ++u) {
 #pragma clang loop unroll(full)
-        for (uint g = 0; g < G; ++g) {
-          const float pg = simd_shuffle(sc[g], ushort(j0 + u));
+        for (uint c = 0; c < C; ++c) {
+          const float pc = simd_shuffle(sc[c], ushort(j0 + u));
 #pragma clang loop unroll(full)
-          for (uint d = 0; d < DPL; ++d) acc[g][d] = fma(pg, vv[u][d], acc[g][d]);
+          for (uint d = 0; d < DPL; ++d) acc[c][d] = fma(pc, vv[u][d], acc[c][d]);
         }
       }
     }
   }
 
-  // Combine the SIMD-groups' partials. A SIMD-group that saw no key has
-  // m = -inf, l = 0 and contributes exp(-inf) = 0.
-  for (uint g = 0; g < G; ++g) {
-    threadgroup float* pg = part + (sg * G + g) * PART;
+  // Combine the SIMD-groups' partials. A SIMD-group that saw no key of a
+  // row has m = -inf, l = 0 for it and contributes weight 0.
+#pragma clang loop unroll(full)
+  for (uint c = 0; c < C; ++c) {
+    threadgroup float* pc = part + (sg * C + c) * PART;
     if (lane == 0) {
-      pg[0] = m[g];
-      pg[1] = l[g];
+      pc[0] = m[c];
+      pc[1] = l[c];
     }
-    for (uint d = 0; d < DPL; ++d) pg[2 + lane + 32 * d] = acc[g][d];
+#pragma clang loop unroll(full)
+    for (uint d = 0; d < DPL; ++d) pc[2 + lane + 32 * d] = acc[c][d];
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  for (uint idx = tid; idx < G * HD; idx += n_threads) {
-    const uint g = idx / HD;
+  for (uint idx = tid; idx < C * HD; idx += n_threads) {
+    const uint c = idx / HD;
     const uint d = idx % HD;
+    const uint t = t0 + c / G;
+    if (t >= p.n_tokens) continue;
+    const uint g = c % G;
+    const ulong row = ulong(s) * p.n_tokens + t;
     float m_all = -INFINITY;
-    for (uint i = 0; i < n_sg; ++i) m_all = max(m_all, part[(i * G + g) * PART]);
+    for (uint i = 0; i < n_sg; ++i) m_all = max(m_all, part[(i * C + c) * PART]);
     float l_all = 0.0f, o = 0.0f;
     for (uint i = 0; i < n_sg; ++i) {
-      threadgroup const float* pi = part + (i * G + g) * PART;
+      threadgroup const float* pi = part + (i * C + c) * PART;
       // m_all is -inf only for a split with no keys at all; avoid -inf - -inf.
       const float w = m_all == -INFINITY ? 0.0f : exp(pi[0] - m_all);
       l_all += pi[1] * w;
       o += pi[2 + d] * w;
     }
     if (sp.n_splits == 1) {
-      out[(ulong(row) * p.n_q_heads + h_kv * G + g) * HD + d] = o / l_all;
+      out[(row * p.n_q_heads + h_kv * G + g) * HD + d] = o / l_all;
     } else {
       // A split that saw no key (a causal row shorter than this chunk's
       // start) leaves m = -inf, l = 0, o = 0: weight zero in the combine.
-      device float* pp = partials + (((ulong(row) * p.n_kv_heads + h_kv) * sp.n_splits + split) * G + g) * PART;
+      device float* pp = partials + (((row * p.n_kv_heads + h_kv) * sp.n_splits + split) * G + g) * PART;
       if (d == 0) {
         pp[0] = m_all;
         pp[1] = l_all;
@@ -189,16 +217,19 @@ kernel void attention_combine(device const float* partials [[buffer(0)]],
   out[(ulong(row) * p.n_q_heads + h) * HD + d] = o / l_all;
 }
 
-#define MM_ATTN_VARIANT(HD, G, VB)                                                                  \
-  template [[host_name("attention_fast_hd" #HD "_g" #G "_vb" #VB)]] kernel void                       \
-  attention_fast<HD, G, VB>(device const float*, device const float*, device const float*,            \
-                            device float*, constant AttentionParams&, constant AttentionSplitParams&, \
-                            device float*, threadgroup float*, uint3, uint, uint3, uint, uint, uint);
+#define MM_ATTN_VARIANT(HD, G, VB, R)                                                               \
+  template [[host_name("attention_fast_hd" #HD "_g" #G "_vb" #VB "_r" #R)]] kernel void               \
+  attention_fast<HD, G, VB, R>(device const float*, device const float*, device const float*,         \
+                               device float*, constant AttentionParams&,                              \
+                               constant AttentionSplitParams&, device float*, threadgroup float*,     \
+                               uint3, uint, uint3, uint, uint, uint);
 
 #define MM_ATTN_INSTANCE(HD, G)                                                                    \
-  MM_ATTN_VARIANT(HD, G, 1)                                                                        \
-  MM_ATTN_VARIANT(HD, G, 4)                                                                        \
-  MM_ATTN_VARIANT(HD, G, 8)                                                                        \
+  MM_ATTN_VARIANT(HD, G, 1, 1)                                                                     \
+  MM_ATTN_VARIANT(HD, G, 4, 1)                                                                     \
+  MM_ATTN_VARIANT(HD, G, 8, 1)                                                                     \
+  MM_ATTN_VARIANT(HD, G, 8, 2)                                                                     \
+  MM_ATTN_VARIANT(HD, G, 8, 4)                                                                     \
   template [[host_name("attention_combine_hd" #HD "_g" #G)]] kernel void attention_combine<HD, G>(  \
       device const float*, device float*, constant AttentionParams&, constant AttentionSplitParams&, \
       uint3);

@@ -95,6 +95,7 @@ struct Tuning {
   int attention_simdgroups = 0;  ///< split-K SIMD-groups per attention threadgroup
   int attention_splits = 0;      ///< split-K threadgroups per (row, KV head); 1 = none
   int attention_vblock = 0;      ///< V rows loaded ahead per step: 1, 4 or 8
+  int attention_rows = 0;        ///< query rows per attention threadgroup: 1, 2 or 4
 };
 Tuning& tuning();
 

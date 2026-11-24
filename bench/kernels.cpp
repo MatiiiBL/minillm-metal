@@ -84,12 +84,14 @@ Options parse(int argc, char** argv) {
       gops::tuning().attention_splits = std::atoi(argv[++i]);
     } else if (a == "--attention-vblock" && i + 1 < argc) {
       gops::tuning().attention_vblock = std::atoi(argv[++i]);
+    } else if (a == "--attention-rows" && i + 1 < argc) {
+      gops::tuning().attention_rows = std::atoi(argv[++i]);
     } else {
       std::fprintf(stderr,
                    "usage: mm_bench_kernels [--filter SUBSTRING] [--samples N] [--no-cpu]\n"
                    "                        [--mma-tile 1|2|3] [--matvec-max-m N] [--matvec-simdgroups N]\n"
                    "                        [--attention-simdgroups N] [--attention-splits N]\n"
-                   "                        [--attention-vblock 1|4|8]\n"
+                   "                        [--attention-vblock 1|4|8] [--attention-rows 1|2|4]\n"
                    "  --filter   only cases whose name contains SUBSTRING (e.g. decode.matmul)\n"
                    "  the others override ops::Tuning (0 = the launcher's default), for sweeps\n");
       std::exit(argc > 1 && (a == "--help" || a == "-h") ? 0 : 1);
@@ -415,8 +417,8 @@ int main(int argc, char** argv) {
   const gops::Tuning& t = gops::tuning();
   std::printf("META {\"program\":\"mm_bench_kernels\",\"thermal_state_end\":\"%s\",\"cpu_threads\":%d,"
               "\"tuning\":{\"mma_tile\":%d,\"matvec_max_m\":%d,\"matvec_simdgroups\":%d,"
-              "\"attention_simdgroups\":%d,\"attention_splits\":%d,\"attention_vblock\":%d}}\n",
+              "\"attention_simdgroups\":%d,\"attention_splits\":%d,\"attention_vblock\":%d,\"attention_rows\":%d}}\n",
               bench::thermal_state().c_str(), minillm::num_threads(), t.mma_tile, t.matvec_max_m,
-              t.matvec_simdgroups, t.attention_simdgroups, t.attention_splits, t.attention_vblock);
+              t.matvec_simdgroups, t.attention_simdgroups, t.attention_splits, t.attention_vblock, t.attention_rows);
   return 0;
 }
