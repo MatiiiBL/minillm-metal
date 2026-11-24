@@ -10,7 +10,10 @@
 //     memory, so no cross-lane reduction is needed per key.
 //   * Online softmax (running max m, running sum l, rescaling the
 //     accumulators by exp(m_old - m_new)), so scores are never stored and
-//     K/V are read exactly once. Masked (future) keys get no weight.
+//     K/V are read exactly once. Masked (future) keys, and keys scoring -inf,
+//     get weight exactly 0 (never exp(-inf - -inf)), and no row multiplies a
+//     V row past its own causal limit, even by 0 (0 * inf is NaN), so a
+//     non-finite K or V only reaches rows that attend to it, as in ref::.
 //   * V accumulation: lane l owns output dims l, l + 32, ...; each key's
 //     probability is broadcast with simd_shuffle and its V row is read with
 //     coalesced loads.
@@ -108,26 +111,58 @@ kernel void attention_fast(device const float* q [[buffer(0)]],
       const bool valid = j < limit[c / G];
       const float score = valid ? sc[c] * p.scale : -INFINITY;
       const float m_new = max(m[c], simd_max(score));
-      // m_new is -inf only while this row has seen no key at all (a later
-      // SIMD-group's first block can be wholly in a short row's future).
-      const float correction = m_new == -INFINITY ? 1.0f : exp(m[c] - m_new);
-      const float pj = valid ? exp(score - m_new) : 0.0f;
+      // m_new is -inf while every key this row has seen so far scored -inf,
+      // or while it has seen none (a later SIMD-group's first block can be
+      // wholly in a short row's future). Those keys get weight 0, as in ref::
+      // (exp(-inf - finite max)), never exp(-inf - -inf) = NaN.
+      const bool none_yet = m_new == -INFINITY;  // uniform across the SIMD-group
+      const float correction = none_yet ? 1.0f : exp(m[c] - m_new);
+      const float pj = valid && !none_yet ? exp(score - m_new) : 0.0f;
       l[c] = l[c] * correction + simd_sum(pj);
 #pragma clang loop unroll(full)
       for (uint d = 0; d < DPL; ++d) acc[c][d] *= correction;
       m[c] = m_new;
       sc[c] = pj;
     }
-    // V rows VB at a time: the VB loads are issued before the FMAs that need
-    // them, so their latencies overlap instead of adding up (a key past the
-    // block reads row `base`, which exists, and gets probability 0 from its
-    // lane).
+    // The block's V rows, into every channel's accumulator: keys
+    // [base, base + n_v), every one of them visible to every row of the group.
     const uint n_block = min(32u, k_end - base);
-    for (uint j0 = 0; j0 < n_block; j0 += VB) {
+    uint n_v = n_block;
+    // With R > 1 the keys run to the group's LAST row's limit, so the block
+    // holding row 0's limit ends with keys an earlier row must not see:
+    // their probability for it is 0, but 0 * V is NaN when V is inf or NaN,
+    // and ref:: never reads V past a row's limit. There are at most R - 1 of
+    // them (the group's limits are consecutive), so they go one at a time,
+    // each into only the rows that see it; then their probabilities are
+    // zeroed and the plain loop below takes the rest. Uniform across the
+    // SIMD-group, and a single compare in every other block.
+    if (R > 1 && base + n_block > limit[0]) {
+      n_v = limit[0] > base ? limit[0] - base : 0;
+      for (uint jj = n_v; jj < n_block; ++jj) {
+        device const float* vj = vbase + ulong(base + jj) * kv_row;
+        float vt[DPL];
+#pragma clang loop unroll(full)
+        for (uint d = 0; d < DPL; ++d) vt[d] = vj[lane + 32 * d];
+#pragma clang loop unroll(full)
+        for (uint c = 0; c < C; ++c) {
+          const float pc = simd_shuffle(sc[c], ushort(jj));
+          if (base + jj >= limit[c / G]) continue;  // uniform: row c / G does not see this key
+#pragma clang loop unroll(full)
+          for (uint d = 0; d < DPL; ++d) acc[c][d] = fma(pc, vt[d], acc[c][d]);
+        }
+      }
+#pragma clang loop unroll(full)
+      for (uint c = 0; c < C; ++c) sc[c] = lane < n_v ? sc[c] : 0.0f;
+    }
+    // V rows VB at a time: the VB loads are issued before the FMAs that need
+    // them, so their latencies overlap instead of adding up (a key past n_v
+    // reads row `base`, which every row sees, with probability 0 from its
+    // lane).
+    for (uint j0 = 0; j0 < n_v; j0 += VB) {
       float vv[VB][DPL];
 #pragma clang loop unroll(full)
       for (uint u = 0; u < VB; ++u) {
-        const uint jj = j0 + u < n_block ? j0 + u : 0;
+        const uint jj = j0 + u < n_v ? j0 + u : 0;
         device const float* vj = vbase + ulong(base + jj) * kv_row;
 #pragma clang loop unroll(full)
         for (uint d = 0; d < DPL; ++d) vv[u][d] = vj[lane + 32 * d];
@@ -169,8 +204,11 @@ kernel void attention_fast(device const float* q [[buffer(0)]],
     float l_all = 0.0f, o = 0.0f;
     for (uint i = 0; i < n_sg; ++i) {
       threadgroup const float* pi = part + (i * C + c) * PART;
-      // m_all is -inf only for a split with no keys at all; avoid -inf - -inf.
-      const float w = m_all == -INFINITY ? 0.0f : exp(pi[0] - m_all);
+      // A SIMD-group whose keys all had weight 0 (it saw none of this row's,
+      // or they all scored -inf) has m = -inf, l = 0 and acc = sum of 0 * V:
+      // weight 0, never exp(-inf - -inf) = NaN (m_all is -inf too when no
+      // SIMD-group saw a key). Branch-free, so the loads need not wait on it.
+      const float w = pi[0] == -INFINITY ? 0.0f : exp(pi[0] - m_all);
       l_all += pi[1] * w;
       o += pi[2 + d] * w;
     }
@@ -210,7 +248,10 @@ kernel void attention_combine(device const float* partials [[buffer(0)]],
   float l_all = 0.0f, o = 0.0f;
   for (uint s = 0; s < sp.n_splits; ++s) {
     device const float* ps = base + s * G * PART;
-    const float w = exp(ps[0] - m_all);
+    // A split whose keys all had weight 0 (a causal row shorter than its
+    // chunk's start, or keys all scoring -inf) has m = -inf and l = 0:
+    // weight 0, never exp(-inf - -inf) = NaN when m_all is -inf too.
+    const float w = ps[0] == -INFINITY ? 0.0f : exp(ps[0] - m_all);
     l_all += ps[1] * w;
     o += ps[2 + d] * w;
   }

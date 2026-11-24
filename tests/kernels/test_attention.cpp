@@ -140,6 +140,110 @@ TEST_CASE("batched attention: each sequence reads only its own cache") {
   gops::tuning() = saved;
 }
 
+namespace {
+
+/// Runs fast attention on host q, k, v and checks rows [0, n_rows) of its
+/// output against ref::attention's: finite, and within kAttention.
+void check_rows(const Tensor& q, const Tensor& k, const Tensor& v, std::int64_t start_pos, std::int64_t n_rows,
+                const std::string& what) {
+  const float scale = 1.0f / std::sqrt(static_cast<float>(q.shape()[2]));
+  Tensor expected = Tensor::empty(q.shape());
+  minillm::ref::attention(q, k, v, start_pos, scale, expected);
+  const GTensor gq = up(q), gk = up(k), gv = up(v);
+  const GTensor gout = zeros(q.shape());
+  run([&](auto& d, auto& b) { gops::attention(d, b, gq, gk, gv, start_pos, scale, gout, Impl::kFast); });
+  const Tensor got = gout.host().slice(0, 0, n_rows);
+  const Tensor want = expected.slice(0, 0, n_rows);
+  const auto count_non_finite = [](const Tensor& t) {
+    std::int64_t n = 0;
+    for (std::int64_t i = 0; i < t.numel(); ++i) n += std::isfinite(t.f32()[i]) ? 0 : 1;
+    return n;
+  };
+  REQUIRE_MESSAGE(count_non_finite(want) == 0, what << ": the reference itself is not finite");
+  const std::int64_t non_finite = count_non_finite(got);
+  CHECK_MESSAGE(non_finite == 0, what << ": " << non_finite << " of " << got.numel() << " outputs not finite");
+  mt::assert_allclose(got, want, tol::kAttention, what);
+}
+
+}  // namespace
+
+TEST_CASE("fast attention stays finite when a SIMD-group's or a split's first keys all score -inf") {
+  // Keys [0, n_inf) of KV head 0 score -inf for every query head (k[.][0] =
+  // -inf against q[.][0] = 1); the later keys are finite, so every row's max
+  // is finite and ref:: gives those keys weight exp(-inf) = 0. The online
+  // softmax must too, rather than exp(-inf - -inf) = NaN while its running
+  // max is still -inf.
+  struct Shape6 {
+    std::int64_t n_tokens, start_pos, n_kv, n_inf;
+  };
+  const Shape6 shapes[] = {{1, 63, 64, 32},     // decode: SIMD-group 0 owns keys 0-31 by default
+                           {16, 48, 64, 32},    // a prefill chunk: R = 2 by default
+                           {1, 255, 256, 128},  // decode with splits: whole chunks of -inf keys
+                           {5, 40, 45, 33}};    // -inf past a block boundary
+  const gops::Tuning saved = gops::tuning();
+  std::uint64_t seed = 500;
+  for (const Shape6& s : shapes) {
+    Tensor q = mt::random_tensor(Shape{s.n_tokens, 9, 64}, seed += 3);
+    Tensor k = mt::random_tensor(Shape{s.n_kv, 3, 64}, seed + 1);
+    const Tensor v = mt::random_tensor(Shape{s.n_kv, 3, 64}, seed + 2);
+    for (std::int64_t t = 0; t < s.n_tokens; ++t) {
+      for (std::int64_t h = 0; h < 9; ++h) q.f32()[(t * 9 + h) * 64] = 1.0f;
+    }
+    for (std::int64_t j = 0; j < s.n_inf; ++j) k.f32()[j * 3 * 64] = -INFINITY;
+    for (const int rows : {0, 1, 2, 4}) {
+      for (const int splits : {0, 1, 2, 4}) {
+        for (const int nsg : {0, 1, 2, 8}) {
+          gops::tuning().attention_rows = rows;
+          gops::tuning().attention_splits = splits;
+          gops::tuning().attention_simdgroups = nsg;
+          check_rows(q, k, v, s.start_pos, s.n_tokens,
+                     "n=" + std::to_string(s.n_tokens) + " start=" + std::to_string(s.start_pos) + " -inf keys [0, " +
+                         std::to_string(s.n_inf) + "), attention_rows " + std::to_string(rows) +
+                         ", attention_splits " + std::to_string(splits) + ", attention_simdgroups " +
+                         std::to_string(nsg));
+        }
+      }
+    }
+  }
+  gops::tuning() = saved;
+}
+
+TEST_CASE("with several rows per threadgroup, no row reads V past its own causal limit") {
+  // A group of R rows reads keys up to its last row's limit. V at position
+  // p is +inf: every row before p must still come out finite and match
+  // ref::, which never reads V past a row's limit (0 * inf would be NaN).
+  struct Case4 {
+    std::int64_t n_tokens, n_q_heads, n_kv_heads, head_dim, start_pos, n_kv;
+    std::vector<std::int64_t> inf_positions;
+  };
+  const Case4 cases[] = {{16, 9, 3, 64, 0, 16, {1, 2, 3, 15}},  // the SmolLM2 prefill repro: row 0 vs V[1]
+                         {8, 9, 3, 64, 29, 40, {31, 32, 33, 36}},  // mid-cache, across a 32-key block boundary
+                         {6, 4, 4, 128, 0, 6, {1, 3, 5}},          // head_dim 128, MHA
+                         {9, 8, 1, 32, 60, 69, {63, 64, 66}}};     // head_dim 32, MQA
+  const gops::Tuning saved = gops::tuning();
+  std::uint64_t seed = 600;
+  for (const Case4& c : cases) {
+    const Tensor q = mt::random_tensor(Shape{c.n_tokens, c.n_q_heads, c.head_dim}, seed += 3);
+    const Tensor k = mt::random_tensor(Shape{c.n_kv, c.n_kv_heads, c.head_dim}, seed + 1);
+    for (const std::int64_t p : c.inf_positions) {
+      Tensor v = mt::random_tensor(Shape{c.n_kv, c.n_kv_heads, c.head_dim}, seed + 2);
+      const std::int64_t row = c.n_kv_heads * c.head_dim;
+      for (std::int64_t i = 0; i < row; ++i) v.f32()[p * row + i] = INFINITY;
+      for (const int rows : {0, 1, 2, 4}) {
+        for (const int nsg : {0, 1, 2}) {
+          gops::tuning().attention_rows = rows;
+          gops::tuning().attention_simdgroups = nsg;
+          check_rows(q, k, v, c.start_pos, p - c.start_pos,
+                     "n=" + std::to_string(c.n_tokens) + " hd=" + std::to_string(c.head_dim) + " start=" +
+                         std::to_string(c.start_pos) + " V[" + std::to_string(p) + "] = inf, attention_rows " +
+                         std::to_string(rows) + ", attention_simdgroups " + std::to_string(nsg));
+        }
+      }
+    }
+  }
+  gops::tuning() = saved;
+}
+
 TEST_CASE("attention matches torch on the golden data") {
   for (const char* name : {"small", "model_prefill", "model_decode"}) {
     const std::string base = std::string("ops/attention_") + name + "_";
