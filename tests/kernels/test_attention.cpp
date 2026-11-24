@@ -67,8 +67,8 @@ TEST_CASE("attention matches ref:: for prefill, decode and chunked prefill") {
       {5, 9, 3, 64, 11, 40, 1.0f},     // chunk mid-cache, longer cache view
       {33, 9, 3, 64, 0, 33, 1.0f},     // prefill not a multiple of any tile
       {128, 9, 3, 64, 0, 128, 1.0f},   // longer prefill
-      {2, 4, 2, 8, 4, 6, 1.0f},        // toy GQA
-      {3, 4, 4, 16, 0, 3, 1.0f},       // MHA (group size 1)
+      {2, 4, 2, 8, 4, 6, 1.0f},        // toy GQA (head_dim 8: naive kernel under kFast too)
+      {3, 4, 4, 16, 0, 3, 1.0f},       // MHA (head_dim 16: naive kernel under kFast too)
       {7, 8, 1, 32, 2, 9, 1.0f},       // MQA (one KV head)
       {4, 9, 3, 64, 3, 7, 12.0f},      // logits near 100: needs the max shift
       {1, 9, 3, 128, 50, 51, 1.0f},    // head_dim 128
@@ -82,10 +82,13 @@ TEST_CASE("attention matches ref:: for prefill, decode and chunked prefill") {
 TEST_CASE("fast attention is correct at every split-K width, within and across threadgroups") {
   namespace gops = minillm::metal::ops;
   const gops::Tuning saved = gops::tuning();
+  // The splits are capped at one per 64 keys, so only the 1024-key decode
+  // step reaches more than 5 of them (11 by default, 16 at the 64 asked).
   const Case cases[] = {{1, 9, 3, 64, 299, 300, 1.0f}, {1, 9, 3, 64, 0, 1, 1.0f},
                         {6, 9, 3, 64, 40, 50, 4.0f},   {1, 8, 1, 32, 95, 96, 1.0f},
                         {2, 9, 3, 128, 70, 72, 1.0f},  {40, 9, 3, 64, 0, 40, 1.0f},
-                        {33, 9, 3, 64, 5, 38, 2.0f},   {7, 8, 1, 32, 3, 10, 1.0f}};
+                        {33, 9, 3, 64, 5, 38, 2.0f},   {7, 8, 1, 32, 3, 10, 1.0f},
+                        {1, 9, 3, 64, 1023, 1024, 1.0f}};
   for (const int rows : {1, 2, 4}) {
     for (const int vb : {1, 4, 8}) {
       for (const int splits : {0, 1, 2, 5, 64}) {
@@ -108,34 +111,54 @@ TEST_CASE("fast attention is correct at every split-K width, within and across t
 }
 
 TEST_CASE("batched attention: each sequence reads only its own cache") {
+  struct BatchCase {
+    std::int64_t n_seqs, n, start, max_seq;
+  };
   // n = 5 is not a multiple of 2 or 4, so with several rows per threadgroup
-  // the last group of each sequence is partial.
-  const std::int64_t n_seqs = 3, n = 5, hq = 9, hk = 3, hd = 64, start = 5, max_seq = 16;
+  // the last group of each sequence is partial. The longer contexts split
+  // the keys across threadgroups at R = 1 (by default into 2, 2, 2 and 5
+  // splits; up to 2, 3, 3 and 10 as asked), each split several 32-key
+  // blocks, so the per-split partials of rows s * n + t and their combine
+  // run for s > 0. The first two are mm_bench_model's batched decode near
+  // context 128 at B = 2 and 8.
+  const BatchCase shapes[] = {{3, 5, 5, 16}, {2, 1, 127, 128}, {8, 1, 130, 131}, {4, 3, 150, 160},
+                              {3, 1, 600, 601}};
+  const std::int64_t hq = 9, hk = 3, hd = 64;
   const float scale = 0.125f;
   namespace gops = minillm::metal::ops;
   const gops::Tuning saved = gops::tuning();
-  for (const int rows : {1, 2, 4}) {
-  gops::tuning().attention_rows = rows;
-  INFO("attention_rows " << rows);
-  for (const Impl impl : kImpls) {
-    const Tensor q = mt::random_tensor(Shape{n_seqs * n, hq, hd}, 41);
-    const Tensor k = mt::random_tensor(Shape{n_seqs, max_seq, hk, hd}, 42);
-    const Tensor v = mt::random_tensor(Shape{n_seqs, max_seq, hk, hd}, 43);
-    const GTensor gq = up(q), gk = up(k), gv = up(v);
-    const GTensor gout = zeros(q.shape());
-    run([&](auto& d, auto& b) { gops::attention(d, b, gq, gk, gv, start, scale, gout, impl); });
+  std::uint64_t seed = 31;
+  for (const BatchCase& bc : shapes) {
+    const std::int64_t n_seqs = bc.n_seqs, n = bc.n, start = bc.start, max_seq = bc.max_seq;
+    seed += 10;
+    const Tensor q = mt::random_tensor(Shape{n_seqs * n, hq, hd}, seed);
+    const Tensor k = mt::random_tensor(Shape{n_seqs, max_seq, hk, hd}, seed + 1);
+    const Tensor v = mt::random_tensor(Shape{n_seqs, max_seq, hk, hd}, seed + 2);
+    std::vector<Tensor> expected;
     for (std::int64_t s = 0; s < n_seqs; ++s) {
       const Tensor qs = q.slice(0, s * n, n).copy_contiguous();
-      const Tensor ks = k.row(s);
-      const Tensor vs = v.row(s);
-      Tensor expected = Tensor::empty(qs.shape());
-      minillm::ref::attention(qs, ks, vs, start, scale, expected);
-      const Tensor got = gout.host().slice(0, s * n, n);
-      mt::assert_allclose(got, expected, tol::kAttention,
-                          std::string("batched attention ") + label(impl) + " sequence " +
-                              std::to_string(s));
+      expected.push_back(Tensor::empty(qs.shape()));
+      minillm::ref::attention(qs, k.row(s), v.row(s), start, scale, expected.back());
     }
-  }
+    const GTensor gq = up(q), gk = up(k), gv = up(v);
+    for (const int splits : {0, 1, 2, 3, 8, 64}) {
+      for (const int rows : {1, 2, 4}) {
+        gops::tuning().attention_rows = rows;
+        gops::tuning().attention_splits = splits;
+        INFO("n_seqs " << n_seqs << ", n " << n << ", start " << start << ", attention_rows " << rows
+                       << ", attention_splits " << splits);
+        for (const Impl impl : kImpls) {
+          const GTensor gout = zeros(q.shape());
+          run([&](auto& d, auto& b) { gops::attention(d, b, gq, gk, gv, start, scale, gout, impl); });
+          for (std::int64_t s = 0; s < n_seqs; ++s) {
+            const Tensor got = gout.host().slice(0, s * n, n);
+            mt::assert_allclose(got, expected[static_cast<std::size_t>(s)], tol::kAttention,
+                                std::string("batched attention ") + label(impl) + " sequence " +
+                                    std::to_string(s));
+          }
+        }
+      }
+    }
   }
   gops::tuning() = saved;
 }
@@ -293,4 +316,32 @@ TEST_CASE("attention validates its arguments") {
                     std::invalid_argument);
   }
   CHECK(b.dispatches() == 0);
+}
+
+TEST_CASE("fast attention runs every GQA group size at every fast head_dim") {
+  // The fast kernel has instances for head_dim 32, 64, 128 and G = 1 (MHA),
+  // 2, 3, 4, 8 (other shapes fall back to the naive kernel, as the head_dim
+  // 8 and 16 cases above do). Each pair runs at every R and V-block choice:
+  // a prefill (R = 2 and 4 with a partial last group), a chunk in the middle
+  // of the cache, and a long decode step split across threadgroups
+  // (attention_combine). R = 4 at head_dim 128, G = 8 does not fit in
+  // threadgroup memory; the launcher runs R = 2 there.
+  const gops::Tuning saved = gops::tuning();
+  for (const std::int64_t hd : {32, 64, 128}) {
+    for (const std::int64_t g : {1, 2, 3, 4, 8}) {
+      const std::int64_t hk = 2, hq = hk * g;
+      const Case cases[] = {{19, hq, hk, hd, 0, 19, 1.0f}, {6, hq, hk, hd, 40, 50, 3.0f},
+                            {1, hq, hk, hd, 200, 201, 1.0f}};
+      for (const int rows : {1, 2, 4}) {
+        for (const int vb : {1, 4, 8}) {
+          gops::tuning().attention_rows = rows;
+          gops::tuning().attention_vblock = vb;
+          INFO("attention_rows " << rows << ", attention_vblock " << vb);
+          std::uint64_t seed = 500;
+          for (const Case& c : cases) check_random(c, Impl::kFast, seed += 3);
+        }
+      }
+    }
+  }
+  gops::tuning() = saved;
 }
