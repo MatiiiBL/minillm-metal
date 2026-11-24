@@ -1,11 +1,15 @@
 # Workflow: benchmarking
 
 Numbers are quoted from the `release` preset only. Every benchmark binary
-refuses to run from any other build (exit status 2) and prints a `META` line
-before its first number: Mac model, CPU and core split, memory, macOS, GPU
-and GPU core count, this repo's commit and minillm's, each with a dirty flag
-(untracked files count), the compiler, and the thermal state. A run from a
-dirty tree prints a warning and must not be quoted.
+refuses to time anything from any other build (exit status 2) and prints a
+`META` line before its first number: Mac model, CPU and core split, memory,
+macOS, GPU and GPU core count, this repo's commit and minillm's, each with a
+dirty flag (untracked files count; `true`, `false`, or the string
+`"unknown"` when git could not tell), the compiler, and the thermal state.
+If either tree was dirty or unknown, the binary prints a `WARNING` on
+stderr, and the numbers must not be quoted: minillm's tree matters as much
+as this one, because the CPU baseline (`minillm::ops`, `minillm::Model`) is
+compiled from it.
 
 ```sh
 cmake --preset release && cmake --build --preset release
@@ -13,11 +17,18 @@ tools/run_benchmarks.sh            # all three, into results/raw/<timestamp>/
 tools/roofline.py                  # plot + table from results/*.jsonl
 ```
 
+`tools/run_benchmarks.sh` refuses to start unless both trees are clean (this
+repo, and `MINILLM_DIR` as the CMake cache names it); `ALLOW_DIRTY=1` makes
+it a scratch run, with a warning. It repeats on the terminal every `WARNING`
+a benchmark printed into its output file.
+
 Run nothing else on the machine meanwhile, GPU or CPU: two benchmarks
 running at once make each other's numbers meaningless (this was observed
 during development: medians 3-10x off their minimum). The machine is a
-fanless MacBook Air: the binaries record the thermal state at start and end,
-and a run that ends `serious` or `critical` was throttled.
+fanless MacBook Air: each binary ends with a second `META` line carrying
+`thermal_state_end` and `"throttled": true|false`. A run that ends `serious`
+or `critical` was throttled: the binary warns on stderr and `roofline.py`
+warns again. Do not quote such a run.
 
 ## The three binaries
 
@@ -36,25 +47,150 @@ What this M4 can actually do, measured rather than quoted from a datasheet:
 | `gpu.commit_wait_latency` | host time to record, commit and wait for a one-dispatch command buffer, µs |
 | `ceiling.cpu.read_bw` | CPU streaming read at 1, 4 (P-cores) and 10 threads, for the CPU baseline's context |
 
-### `mm_bench_kernels` — every kernel at SmolLM2's shapes
+### `mm_bench_kernels` — the forward pass's kernels, one by one
 
-Naive and fast GPU kernels, and minillm's optimized CPU kernels
-(`minillm::ops`, default thread count), at the shapes the forward pass runs
-them with: decode (m = 1), batched decode (m = 2..64), prefill (m = 128,
-512), attention at contexts 128 to 2048, and the small ops.
+The ops `GpuModel::forward_batch` (src/model/gpu_model.cpp) dispatches, at
+the shapes it dispatches them with, for SmolLM2-135M: hidden 576, 9 query
+heads and 3 KV heads of 64, intermediate 1536, vocabulary 49152.
 
-- A GPU sample is one command buffer with N back-to-back calls; time per call
-  = GPU time / N, N calibrated so a sample is >= 4 ms. Launch latency is
-  amortized, but the serial encoder's gap between dependent dispatches is
-  included, because the forward pass pays it too.
-- **Cold weights.** Consecutive calls cycle through distinct copies of the
-  weight (>= 192 MB in total), so each call streams its weight from DRAM, as
-  each layer does in a real pass. A repeated 0.7 MB decode projection would
-  otherwise be served from cache and its bandwidth would be fiction.
-- Bytes and FLOPs are algorithmic minimums (inputs read once, outputs written
-  once, 2 FLOPs per multiply-add); GB/s and GFLOP/s are those divided by the
-  measured time.
-- Median of 7 samples, with min and max.
+| Op (case name) | GPU call | dtypes | m |
+| --- | --- | --- | --- |
+| `embedding` | `ops::embedding`, table [49152, 576] | f32, bf16, q8_0 | 1, 2..32, 128, 512 |
+| `rmsnorm` | `ops::rmsnorm` on [m, 576] | f32 | 1, 2..32, 128, 512 |
+| `qkv` | `ops::matmul` with the fused [960, 576] QKV weight | f32, bf16, q8_0 | 1, 2..32, 128, 512 |
+| `rope_store_kv` | `ops::rope_store_kv`: RoPE on q and k out of the qkv rows, k and v into the cache | f32 | 1, 2..32, 128, 512 |
+| `attention` | `ops::attention` | f32 | see below |
+| `o_proj` | `ops::matmul_add`, w [576, 576], residual in the epilogue, in place | f32, bf16, q8_0 | 1, 2..32, 128, 512 |
+| `swiglu` | `ops::matmul_swiglu`, gate and up [1536, 576] | f32, bf16, q8_0 | 1, 2..32, 128, 512 |
+| `down_proj` | `ops::matmul_add`, w [576, 1536], residual in place | f32, bf16, q8_0 | 1, 2..32, 128, 512 |
+| `lm_head` | `ops::matmul`, w [49152, 576] | f32, bf16, q8_0 | 1, 2..32 |
+
+m is the number of rows in the pass: 1 at decode (`decode.*`), one per
+sequence in batched decode (`batch.*`, m = 2, 4, 8, 16, 32), the prompt at
+prefill (`prefill.*`, m = 128, 512). The LM head only ever sees one row per
+sequence, so prefill's LM head is `decode.lm_head.m1`. Decode and batched
+decode `rope_store_kv` write position 127; prefill writes positions 0..m-1.
+Which kernel a call becomes depends on m (matvec up to
+`Tuning::matvec_max_m` = 4, SIMD-group MMA above it; `matmul_swiglu` is one
+`matvec_swiglu` dispatch at decode and two MMA matmuls plus `silu_mul` above
+it), and every row says which: see "kernels" below.
+
+Attention, f32, SmolLM2's 9/3 heads of 64, `start_pos` = context − n:
+
+| Case | sequences | n (query rows each) | context |
+| --- | --- | --- | --- |
+| `decode.attention.ctx{128,512,2048}.n1` | 1 | 1 | 128, 512, 2048 |
+| `batch.attention.ctx128.n1.b{2,4,8,16,32}` | 2..32 | 1 | 128 each |
+| `chunk.attention.ctx{512,2048}.n{4,16,64}` | 1 | 4, 16, 64 | 512, 2048 (chunked prefill; n = 1 is the decode case) |
+| `prefill.attention.ctx{128,512}.n{128,512}` | 1 | 128, 512 | = n |
+
+Each case has a `fast` row, a `naive` row at m = 1 and m = 128 and for
+decode and prefill attention (one decode and one prefill size show the gap;
+`rope_store_kv` has one implementation), and a `cpu` row: 170 cases, 380
+rows. A row's name is `<regime>.<op>.<shape>.<dtype>.<impl>`, e.g.
+`batch.swiglu.m8.bf16.fast`; `--filter SUBSTRING` keeps the rows whose name
+contains it (`--filter .q8_0.`, `--filter prefill.attention`).
+`--list` prints every selected row with its bytes, FLOPs and rotation and
+builds nothing; `--check` builds every selected case and runs each row once,
+untimed, from any build (under the asan preset with `MTL_DEBUG_LAYER=1
+MTL_SHADER_VALIDATION=1` it checks every view the cases bind), proves for
+the two special layouts below that a cycle touches no data twice, and
+prints the process footprint after each case is freed.
+
+**Method.**
+
+- **One case at a time**, in a fixed order: its memory is allocated, its
+  rows (naive, fast, cpu) are timed one after another, and it is freed
+  before the next case is built. A run over every case peaks at about
+  0.55 GB of process footprint.
+- **Cold data.** Each call reads its inputs from, and writes its outputs to,
+  a slot of its own: views at distinct offsets of one large buffer, each
+  tensor on its own 256-byte boundary, so no two slots share a cache line.
+  Consecutive calls take consecutive slots, round robin, and a case has
+  `slots = max(2, ceil(192 MB / bytes))` of them, so one cycle touches
+  `rotation_bytes = slots × bytes >= 192 MB` (every BENCH line states it)
+  before any call sees its data again: far past the GPU's caches and the
+  CPU's (16 MB P-cluster L2 plus the SLC), so every call, small ops and
+  attention included, streams from DRAM, as each of the 30 layers does in a
+  forward pass. The copies hold the same values at distinct addresses;
+  caches are indexed by address. Two layouts need more than plain slots:
+  the embedding table is replicated (`ceil(slots / (49152 / m))` copies)
+  and slot i reads m rows of its own from copy `i / (49152 / m)`, scattered
+  by a stride coprime with the vocabulary; `rope_store_kv`'s caches are laid
+  out so that every slot's writes land on rows no other slot writes.
+  `--check` verifies both: it counts the (copy, row) pairs a cycle's ids
+  read, and the cache rows a cycle writes (from NaN-filled caches, GPU and
+  CPU each).
+- **Warm-up.** Before anything is timed, one pass over every slot runs
+  untimed (pages mapped, clocks up); it stops after about 1 s, which only a
+  slow naive kernel reaches.
+- **GPU timing.** A sample is one command buffer with N back-to-back calls;
+  time per call = GPU time / N, N calibrated (4, 8, ..., 4096) so a sample
+  is >= 4 ms. Launch latency is amortized, but the serial encoder's gap
+  between dependent dispatches is included, because the forward pass pays
+  it too.
+- **Kernels.** Every GPU row's `kernels` field lists the pipelines one call
+  dispatched, in order, from the Batch's dispatch log
+  (`Batch::log_dispatches`), and `dispatches` counts them. A number is
+  attributed to the kernel that produced it, never inferred from m.
+- **CPU rows** time `minillm::ops` (its optimized, multi-threaded kernels,
+  default thread count) by wall clock, with the same slots and rotation,
+  on the same math as the GPU kernel. Their `cpu_ops` field says exactly
+  what they run, because they are *not* `minillm::Model`'s op sequence:
+  `qkv` is one `ops::matmul` with the stacked weight (the CPU engine runs
+  three), `o_proj` and `down_proj` are `ops::matmul` then `ops::add`
+  (minillm has no fused op), `swiglu` is two `ops::matmul` and
+  `ops::silu_mul`, `rope_store_kv` copies q and k out of the qkv rows, runs
+  `ops::rope`, and copies k and v into the cache, batched attention runs
+  `ops::attention` once per sequence.
+- Median of 7 samples (`--samples`), with min and max.
+
+**Bytes and FLOPs** are the op's algorithmic minimum: every input read
+once, every output written once, 2 FLOPs per multiply-add. W(n, k) is the
+weight's size in its format: 4nk bytes (f32), 2nk (bf16), 34nk/32 (q8_0).
+GB/s and GFLOP/s are these over the measured time.
+
+| Op | bytes | FLOPs |
+| --- | --- | --- |
+| `qkv`, `lm_head` (`matmul`, n × k weight) | W(n, k) + 4(mk + mn) | 2mnk |
+| `o_proj`, `down_proj` (`matmul_add`) | W(n, k) + 4(mk + 2mn): x, the residual read, out written | 2mnk + mn |
+| `swiglu` (`matmul_swiglu`, n = 1536, k = 576) | 2 W(n, k) + 4(mk + mn): both weights | 4mnk + 5mn (silu × up: negate, exp, add, divide, multiply) |
+| `rmsnorm` (k = 576) | 4(2mk + k): x, out, the weight | 4mk |
+| `rope_store_kv` | 4 · 2 · 960m: the qkv rows read; q, k, v written | 3m(576 + 192): 6 per rotated pair (4 multiplies, 2 adds) |
+| `attention` (B sequences, n rows each, context c) | 4(2 · B · c · 192 + 2 · Bn · 576): K and V once, q, out | 4 · 576 · B · Σₜ (start + t + 1): q·k and p·v per (row, key); softmax not counted |
+| `embedding` | m(row + 4 + 4 · 576): m table rows (row = 2304, 1152 or 612 bytes), the ids, out | 0 (a gather; Q8_0's scale multiply is not counted) |
+
+The implementation may move more than this (an MMA kernel re-reads x from
+cache for every column tile; `matmul_swiglu` above matvec_max_m writes and
+re-reads the up projection), which shows as a lower share of the roof, not
+as more bytes.
+
+**BENCH fields**: `case`, `op`, `impl` (fast, naive, cpu), `dtype`, `m`,
+`n`, `k` (for attention: query rows, context, head_dim; for embedding: rows,
+hidden, vocabulary), `bytes`, `flops`, `gbps`, `gflops`, `rotation_bytes`,
+`slots`, `arena_bytes`, `kernels` and `dispatches` (GPU rows) or `cpu_ops`
+(CPU rows), and `seqs` and `start_pos` for attention and `rope_store_kv`.
+The closing `META` line adds `cpu_threads` and the `tuning` in effect.
+
+### `tools/roofline.py` — the plot and the check
+
+Each fast row becomes a point at its algorithmic intensity (FLOPs / bytes)
+and achieved GFLOP/s, classified by its `kernels` (MMA if any is
+`matmul_mma*`, then `matvec_*`, `attention_*`, other). Its roof is
+min(measured DRAM read bandwidth × intensity, compute ceiling): the measured
+MMA ceiling for a row that dispatches an MMA kernel, the measured FMA
+ceiling for any other. Rows without FLOPs (embedding) are judged by
+bandwidth alone: share = GB/s / DRAM read bandwidth; they are in the table,
+not the plot.
+
+It **refuses** (exit status 1, nothing written) when any GPU row, fast or
+naive, is more than 3% above its roof, a CPU row streams faster than the
+CPU's measured read bandwidth, or a row rotated less than 192 MB (or names
+no kernels). Each of these means the accounting or the rotation is wrong,
+not that the kernel is good. It warns about dirty or unknown trees and
+throttled runs. `tools/test_roofline.py` tests these rules on synthetic
+results, and `tools/test_run_benchmarks.sh` the run script's provenance
+checks, with stub binaries; neither builds or times anything.
 
 ### `mm_bench_model` — the whole model, CPU against GPU
 
@@ -70,3 +206,14 @@ minillm's CPU engine (`minillm::Model`, its default threading) against
 Wall clock for both, including for the GPU recording, submitting and waiting
 on the command buffer; the GPU's execution time is reported next to it. CPU
 and GPU samples alternate so drift (heat) hits both. Median of 5.
+
+## Tuning overrides
+
+Both `mm_bench_kernels` and `mm_bench_model` take every `ops::Tuning` knob
+on the command line (0 = the launcher's default), for sweeps:
+`--matvec-max-m`, `--matvec-simdgroups`, `--mma-tile`,
+`--attention-simdgroups`, `--attention-splits`, `--attention-vblock`,
+`--attention-rows`. They are one table, `kTuningKnobs` in
+bench/bench_util.h, one line per knob; a new knob is one more line there,
+and it then appears in both binaries' `--help` and in their closing `META`
+line's `tuning` object.
