@@ -44,6 +44,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <span>
 #include <string>
@@ -278,6 +279,10 @@ struct Calls {
   std::shared_ptr<const Arena> arena;
   GpuCall gpu;
   CpuCall cpu;
+  /// For the layouts that are more than plain slots (an embedding table's
+  /// copies, caches written in place): checks that no two calls of a cycle
+  /// touch the same data; returns what is wrong, or "". Run by --check.
+  std::function<std::string(Device&)> verify;
 };
 
 /// One case: an op of the forward pass at one shape and weight format. Its
@@ -451,6 +456,21 @@ void add_embedding(std::vector<Case>& cases, const std::string& regime, std::int
       minillm::ops::embedding(a->host(table_at(i), Shape{kVocab, kHidden}, dtype),
                               std::span<const std::int32_t>(a->ints(fids, i), static_cast<std::size_t>(m)), out);
     };
+    calls.verify = [a, fids, table_at, slots, m, table, copies](Device&) -> std::string {
+      // Every (table copy, row) pair a cycle reads, counted once.
+      std::vector<bool> seen(static_cast<std::size_t>(copies * kVocab));
+      for (std::int64_t i = 0; i < slots; ++i) {
+        const std::size_t copy = table_at(i) / table;
+        for (std::int64_t t = 0; t < m; ++t) {
+          const std::size_t pair = copy * kVocab + static_cast<std::size_t>(a->ints(fids, i)[t]);
+          if (copy >= static_cast<std::size_t>(copies) || seen[pair]) {
+            return "slot " + std::to_string(i) + " reads a row another slot of the cycle reads, or past the copies";
+          }
+          seen[pair] = true;
+        }
+      }
+      return "";
+    };
     return calls;
   };
   cases.push_back(std::move(c));
@@ -514,10 +534,10 @@ void add_rope_store_kv(std::vector<Case>& cases, const std::string& regime, std:
     // The caches are written in place, one position per row, so they live
     // in the prefix, laid out so that every slot's writes land on rows of
     // their own: slot i's view [n_seqs, M, kv_heads, head_dim] starts at
-    // row i * n_tokens, and M >= slots * n_tokens keeps the sequences of
-    // different slots apart. Slot i, sequence s, token t writes row
-    // i * n_tokens + start + t + s * M of the region.
-    const std::int64_t max_seq = std::max(slots * n_tokens, start + n_tokens);
+    // row i * n_tokens, and with several sequences M >= slots * n_tokens
+    // keeps the sequences of different slots apart. Slot i, sequence s,
+    // token t writes row i * n_tokens + start + t + s * M of the region.
+    const std::int64_t max_seq = n_seqs > 1 ? std::max(slots * n_tokens, start + n_tokens) : start + n_tokens;
     const std::int64_t region_rows = (slots - 1) * n_tokens + n_seqs * max_seq;
     constexpr std::size_t row_bytes = static_cast<std::size_t>(kKvDim) * sizeof(float);
     const std::size_t region = round_up(static_cast<std::size_t>(region_rows) * row_bytes, kAlign);
@@ -554,6 +574,32 @@ void add_rope_store_kv(std::vector<Case>& cases, const std::string& regime, std:
         std::memcpy(a->ptr(cache(1, i) + static_cast<std::size_t>(row) * row_bytes), qkv + r * kQkvDim + kQDim + kKvDim,
                     row_bytes);
       }
+    };
+    // Fill both caches with NaN, run every slot once (GPU, then CPU), and
+    // count the cache rows written: a cycle must write rows * slots distinct
+    // rows of each cache.
+    calls.verify = [a, region, slots, rows, gpu = calls.gpu, cpu = calls.cpu](Device& d) -> std::string {
+      const std::size_t floats = region / sizeof(float);
+      float* caches = reinterpret_cast<float*>(a->ptr(0));
+      for (int pass = 0; pass < 2; ++pass) {
+        std::fill(caches, caches + 2 * floats, std::numeric_limits<float>::quiet_NaN());
+        if (pass == 0) {
+          for (std::int64_t i = 0; i < slots;) {
+            Batch b = d.batch();
+            for (int n = 0; n < kMaxCalls && i < slots; ++n, ++i) gpu(d, b, i, Impl::kFast);
+            b.run();
+          }
+        } else {
+          for (std::int64_t i = 0; i < slots; ++i) cpu(i);
+        }
+        std::int64_t written = 0;
+        for (std::size_t r = 0; r < 2 * floats / kKvDim; ++r) written += std::isnan(caches[r * kKvDim]) ? 0 : 1;
+        if (written != 2 * rows * slots) {
+          return std::string(pass == 0 ? "GPU" : "CPU") + " calls wrote " + std::to_string(written) +
+                 " distinct cache rows, not " + std::to_string(2 * rows * slots);
+        }
+      }
+      return "";
     };
     return calls;
   };
@@ -852,6 +898,14 @@ void run_case(Device& dev, const Options& opt, const Case& c, std::int64_t slots
       continue;
     }
     report(c, in, time_gpu(dev, calls.gpu, impl, slots, opt.samples), kernels, arena);
+  }
+  if (opt.check && calls.verify) {
+    const std::string wrong = calls.verify(dev);
+    if (!wrong.empty()) {
+      std::fprintf(stderr, "check %-38s FAILED: %s\n", c.name.c_str(), wrong.c_str());
+      std::exit(1);
+    }
+    std::fprintf(stderr, "check %-38s layout: no data touched twice in a cycle\n", c.name.c_str());
   }
   if (want_cpu) {
     if (opt.check) {
