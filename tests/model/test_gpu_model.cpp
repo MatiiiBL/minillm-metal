@@ -12,6 +12,9 @@
 //      each produces alone.
 //   5. Prefill-then-decode against a one-shot prefill, argument validation,
 //      reset().
+//   6. The logits forward() returns with no hook installed (the path every
+//      caller runs; test 1 needs the hook) against torch at kLogits, alone
+//      and as each sequence of a batch.
 
 #include <doctest/doctest.h>
 
@@ -138,13 +141,23 @@ double top2_gap(std::span<const float> logits) {
 struct Prompt {
   std::string name;
   std::vector<std::int32_t> ids;
+  bool oracle = false;  ///< one of the oracle prompts, not a text prompt
 };
 
+/// A missing oracle prompt is a skip like any other (and fails ctest), not a
+/// smaller set.
 std::vector<Prompt> prompt_set() {
   std::vector<Prompt> prompts;
   for (int p = 0; p < 3; ++p) {
     const std::string f = prompt_file(p, "input_ids", "model");
-    if (mt::oracle_has(f)) prompts.push_back({"oracle p" + std::to_string(p), mt::oracle_npy(f).as_i32_narrowing()});
+    if (!mt::oracle_has(f)) {
+      const std::string reason = "missing oracle data: " + f + " — the prompt set runs without oracle p" +
+                                 std::to_string(p) + "; run `python oracle/generate.py`";
+      mt::note_skip(reason);
+      MESSAGE("SKIP: " << reason);
+      continue;
+    }
+    prompts.push_back({"oracle p" + std::to_string(p), mt::oracle_npy(f).as_i32_narrowing(), true});
   }
   const minillm::Tokenizer tok = minillm::Tokenizer::from_dir(mt::models_dir() / kModel);
   const char* const texts[] = {
@@ -155,7 +168,7 @@ std::vector<Prompt> prompt_set() {
       "1, 1, 2, 3, 5, 8, 13, 21,",
       "Q: What is the boiling point of water at sea level?\nA:",
   };
-  for (const char* t : texts) prompts.push_back({std::string("\"") + t + "\"", tok.encode(t)});
+  for (const char* t : texts) prompts.push_back({std::string("\"") + t + "\"", tok.encode(t), false});
   return prompts;
 }
 
@@ -271,11 +284,12 @@ TEST_CASE("batched decoding: sequences decoded together match each decoded alone
   constexpr std::int64_t kNew = 32;
   // Equal-length prompts: the text prompts, cut to the shortest one's length.
   std::vector<Prompt> prompts = prompt_set();
-  prompts.erase(prompts.begin(), prompts.begin() + 3);  // text prompts only
+  std::erase_if(prompts, [](const Prompt& p) { return p.oracle; });  // text prompts only
   std::size_t len = prompts.front().ids.size();
   for (const Prompt& p : prompts) len = std::min(len, p.ids.size());
   for (Prompt& p : prompts) p.ids.resize(len);
   const auto n_seqs = static_cast<std::int64_t>(prompts.size());
+  MESSAGE("batch of " << n_seqs << " text prompts, cut to " << len << " tokens");
 
   for (const DType dtype : {DType::BF16, DType::Q8_0}) {
     for (const Impl impl : {Impl::kNaive, Impl::kFast}) {
@@ -395,6 +409,50 @@ TEST_CASE("forward validates its arguments and reset() starts over") {
   CHECK(model.seq_len() == 7);
   CHECK_THROWS_AS(model.forward_batch(std::vector<std::int32_t>{1, 2}, 2, 7), std::invalid_argument);
   model.reset();
+  // A pass at start_pos 0 is accepted at any cached length and gives the
+  // same logits either way, so check that the cache was really emptied.
+  CHECK(model.seq_len() == 0);
+  CHECK_THROWS_AS(model.forward(ids, 1), std::invalid_argument);  // nothing left to continue
   const std::span<const float> again = model.forward(ids, 0);
   CHECK(std::equal(again.begin(), again.end(), first.begin()));
+}
+
+TEST_CASE("the logits forward() returns without a hook match torch, alone and batched") {
+  // With a hidden-state hook (test 1) the final norm runs on every row and
+  // the last row is gathered from the result; without one, forward()
+  // gathers each sequence's last row and norms only that, in place. Every
+  // caller runs the second path, so it is held to kLogits too: one prompt
+  // alone, then the same prompt as both sequences of a batch (two LM-head
+  // rows).
+  if (skip_without_checkpoint()) return;
+  const std::int64_t vocab = config().vocab_size;
+  for (const DType dtype : {DType::F32, DType::BF16, DType::Q8_0}) {
+    for (const Impl impl : {Impl::kNaive, Impl::kFast}) {
+      GpuModel model = gpu_model(dtype, impl, 2);
+      for (int p = 0; p < 3; ++p) {
+        const std::string sec = section(dtype);
+        MINILLM_SKIP_WITHOUT_ORACLE({prompt_file(p, "input_ids", sec), prompt_file(p, "logits", sec)});
+        const std::vector<std::int32_t> ids = mt::oracle_npy(prompt_file(p, "input_ids", sec)).as_i32_narrowing();
+        const std::vector<float> all = mt::oracle_npy(prompt_file(p, "logits", sec)).as_f32();
+        const auto n = static_cast<std::int64_t>(ids.size());
+        const std::span<const float> expected(all.data() + (n - 1) * vocab, static_cast<std::size_t>(vocab));
+        const std::string what = fmt(dtype, impl) + " p" + std::to_string(p);
+
+        model.reset();
+        const std::span<const float> alone = model.forward(ids, 0);
+        mt::assert_allclose(alone, expected, tol::kLogits, what + ": last-row logits, no hook");
+        const double use = tolerance_use(alone, expected, tol::kLogits);
+
+        std::vector<std::int32_t> twice = ids;
+        twice.insert(twice.end(), ids.begin(), ids.end());
+        model.reset();
+        const std::span<const float> both = model.forward_batch(twice, 2, 0);
+        for (std::size_t s = 0; s < 2; ++s) {
+          mt::assert_allclose(both.subspan(s * static_cast<std::size_t>(vocab), static_cast<std::size_t>(vocab)),
+                              expected, tol::kLogits, what + ": batch of 2, sequence " + std::to_string(s));
+        }
+        MESSAGE(what << ": no-hook logits use " << 100 * use << "% of kLogits");
+      }
+    }
+  }
 }
