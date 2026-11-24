@@ -10,26 +10,36 @@ results/), and writes:
                                               GFLOP/s, its roof and the share
                                               of it reached
 
-The roof of a kernel is min(measured DRAM read bandwidth x intensity, the
-compute ceiling for its instruction mix): the SIMD-group MMA ceiling for the
-MMA matmul, the FMA ceiling for everything else. Intensity is algorithmic
-(FLOPs / minimum bytes: every input read once, every output written once), as
+Each point is classified by the kernels its row says it dispatched (the
+"kernels" field, from the Batch's dispatch log), never by its shape. The roof
+of a point is min(measured DRAM read bandwidth x intensity, compute ceiling):
+the measured SIMD-group MMA ceiling if any of its kernels is the MMA matmul,
+the measured FMA ceiling otherwise. A row with no FLOPs (the embedding
+gather) is judged by bandwidth alone. Intensity is algorithmic (FLOPs /
+minimum bytes: every input read once, every output written once), as
 mm_bench_kernels computes it.
+
+Refuses (exit status 1, nothing written) when a GPU row lands more than 3%
+above its roof, a CPU row streams faster than the CPU's measured read
+bandwidth, or a row rotated less than 192 MB: each means the accounting or
+the cold-data rotation is wrong, and no plot should be drawn from it. Warns
+when a run came from a dirty (or unknown) tree, this repo's or minillm's, or
+ended with the machine throttling.
 
 Usage: tools/roofline.py [--ceilings results/ceilings.jsonl]
                          [--kernels results/kernels.jsonl] [--out-dir docs]
+                         [--table results/roofline.md]
 """
 
 import argparse
 import json
-import math
 import os
 import sys
 
-import matplotlib
-
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt  # noqa: E402
+# Above the roof by more than this is not noise: the run is refused.
+ROOF_TOLERANCE = 0.03
+# mm_bench_kernels' cold rotation (kColdBytes in bench/kernels.cpp).
+MIN_ROTATION_BYTES = 192e6
 
 # The validated reference palette (dataviz skill, references/palette.md):
 # three categorical slots validate all-pairs in both modes; the fourth group
@@ -49,10 +59,10 @@ THEMES = {
 
 FAMILIES = [
     # (key, legend label, marker)
-    ("matvec", "matmul, decode (matvec, m <= 8)", "o"),
-    ("mma", "matmul, prefill (SIMD-group MMA)", "s"),
-    ("attention", "attention", "^"),
-    ("other", "rmsnorm, rope, silu_mul, add", "D"),
+    ("matvec", "matvec kernels (matvec_*)", "o"),
+    ("mma", "SIMD-group MMA matmul (matmul_mma*)", "s"),
+    ("attention", "attention (attention_*)", "^"),
+    ("other", "rmsnorm, rope_store_kv", "D"),
 ]
 
 
@@ -60,46 +70,83 @@ def read_bench(path):
     rows = []
     meta = []
     with open(path) as f:
-        for line in f:
-            if line.startswith("BENCH "):
-                rows.append(json.loads(line[6:]))
-            elif line.startswith("META "):
-                meta.append(json.loads(line[5:]))
+        for n, line in enumerate(f, 1):
+            try:
+                if line.startswith("BENCH "):
+                    rows.append(json.loads(line[6:]))
+                elif line.startswith("META "):
+                    meta.append(json.loads(line[5:]))
+            except json.JSONDecodeError as e:
+                sys.exit(f"roofline.py: {path}:{n}: not valid JSON ({e})")
     return rows, meta
 
 
 def family(row):
-    op = row["op"]
-    if op == "matmul":
-        return "matvec" if row["m"] <= 8 else "mma"
-    if op == "attention":
+    """The kernel family of a GPU row, from the pipelines it dispatched."""
+    kernels = row.get("kernels")
+    if not kernels:
+        sys.exit(f"roofline.py: {row['name']} names no kernels; it comes from an mm_bench_kernels older than "
+                 "the dispatch log. Re-run the benchmark.")
+    if any(k.startswith("matmul_mma") for k in kernels):
+        return "mma"
+    if any(k.startswith("matvec_") for k in kernels):
+        return "matvec"
+    if any(k.startswith("attention_") for k in kernels):
         return "attention"
     return "other"
 
 
 def ceilings(rows):
-    by = {r["name"]: r["value"] for r in rows}
+    by = {}
+    for r in rows:
+        by[r["name"]] = max(by.get(r["name"], 0.0), r["value"])  # ceiling.cpu.read_bw: one row per thread count
     need = ["ceiling.gpu.read_bw", "ceiling.gpu.fma_f32", "ceiling.gpu.mma_f32"]
     missing = [n for n in need if n not in by]
     if missing:
         sys.exit(f"roofline.py: ceilings file lacks {missing}")
-    return by["ceiling.gpu.read_bw"], by["ceiling.gpu.fma_f32"], by["ceiling.gpu.mma_f32"]
+    return by["ceiling.gpu.read_bw"], by["ceiling.gpu.fma_f32"], by["ceiling.gpu.mma_f32"], by.get("ceiling.cpu.read_bw")
 
 
-def roof(fam, ai, bw, fma, mma):
+def judge(row, bw, fma, mma):
+    """(family, intensity, roof, share). A row with no FLOPs is judged by
+    bandwidth: roof in GB/s, share = GB/s / bandwidth."""
+    fam = family(row)
+    if row["flops"] <= 0:
+        return fam, 0.0, bw, row["gbps"] / bw
+    ai = row["flops"] / row["bytes"]
     peak = mma if fam == "mma" else fma
-    return min(bw * ai, peak)
+    roof = min(bw * ai, peak)
+    return fam, ai, roof, row["gflops"] / roof
+
+
+def provenance_warnings(metas):
+    out = []
+    for m in metas:
+        prog = m.get("program", "?")
+        for key, what in (("dirty", "this repo"), ("minillm_dirty", "minillm (the CPU baseline's source)")):
+            if key not in m or m[key] is False:
+                continue
+            state = "a dirty tree" if m[key] is True else f"an unknown tree state ({m[key]!r})"
+            out.append(f"{prog} was built with {what} in {state}: do not quote these numbers")
+        state = m.get("thermal_state_end")
+        if m.get("throttled") or state in ("serious", "critical"):
+            out.append(f"{prog} ended with thermal state {state}: the machine was throttling; "
+                       "do not quote these numbers")
+    return out
 
 
 def short(row):
-    """A compact label: 'decode gate_up bf16' etc."""
-    parts = row["name"].split(".")  # kernel.<regime>.<op>.<shape...>
-    regime = parts[1]
-    rest = parts[3:]
-    return " ".join([regime] + rest + [row["dtype"]])
+    """A compact label: 'decode qkv m1 bf16'."""
+    regime, op, *shape = row["case"].split(".")[:-1]
+    return " ".join([regime, op] + shape + [row["dtype"]])
 
 
 def plot(points, bw, fma, mma, theme, path, meta):
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
     t = THEMES[theme]
     fig, ax = plt.subplots(figsize=(9.5, 6.2), dpi=150)
     fig.patch.set_facecolor(t["surface"])
@@ -152,7 +199,7 @@ def plot(points, bw, fma, mma, theme, path, meta):
     ax.set_title(title, color=t["ink"], fontsize=11, loc="left", pad=12)
     m = meta
     sub = (f"{m.get('machine', '?')} ({m.get('gpu', '?')}, {m.get('gpu_cores', '?')} GPU cores), "
-           f"macOS {m.get('macos', '?')}, commit {m.get('commit', '?')[:10]}, release build")
+           f"macOS {m.get('macos', '?')}, commit {str(m.get('commit', '?'))[:10]}, release build")
     fig.text(0.01, 0.01, sub, color=t["muted"], fontsize=7.5)
     leg = ax.legend(loc="upper left", frameon=False, fontsize=8.5)
     for text in leg.get_texts():
@@ -172,48 +219,73 @@ def main():
 
     c_rows, c_meta = read_bench(args.ceilings)
     k_rows, k_meta = read_bench(args.kernels)
-    bw, fma, mma = ceilings(c_rows)
+    bw, fma, mma, cpu_bw = ceilings(c_rows)
     meta = next((m for m in k_meta if "machine" in m), {})
-    for m in (c_meta[0] if c_meta else {}), meta:
-        if m.get("dirty"):
-            print(f"roofline.py: WARNING: {m.get('program')} ran from a dirty tree", file=sys.stderr)
+    for w in provenance_warnings(c_meta + k_meta):
+        print(f"roofline.py: WARNING: {w}", file=sys.stderr)
 
+    # Every row is checked, not only the plotted ones.
+    violations = []
     points = []
     for r in k_rows:
-        if r.get("impl") != "fast" or r["flops"] <= 0:
+        rot = r.get("rotation_bytes")
+        if rot is None or rot < MIN_ROTATION_BYTES:
+            violations.append(f"{r['name']}: rotation {rot} bytes < {MIN_ROTATION_BYTES:.0f}: its data may be "
+                              "served from cache")
+        if r.get("impl") == "cpu":
+            if cpu_bw is not None and r["gbps"] > cpu_bw * (1 + ROOF_TOLERANCE):
+                violations.append(f"{r['name']}: {r['gbps']:.1f} GB/s is above the CPU's measured read bandwidth "
+                                  f"{cpu_bw:.1f} GB/s")
             continue
-        ai = r["flops"] / r["bytes"]
-        fam = family(r)
-        p = {"row": r, "ai": ai, "gflops": r["gflops"], "gbps": r["gbps"], "family": fam,
-             "roof": roof(fam, ai, bw, fma, mma)}
-        p["share"] = p["gflops"] / p["roof"]
-        points.append(p)
+        fam, ai, roof, share = judge(r, bw, fma, mma)
+        if share > 1 + ROOF_TOLERANCE:
+            unit = "GB/s" if r["flops"] <= 0 else "GFLOP/s"
+            got = r["gbps"] if r["flops"] <= 0 else r["gflops"]
+            violations.append(f"{r['name']} ({' + '.join(r['kernels'])}): {got:.1f} {unit} is {100 * share:.0f}% "
+                              f"of its roof {roof:.1f} {unit}")
+        if r.get("impl") == "fast":
+            points.append({"row": r, "ai": ai, "gflops": r["gflops"], "gbps": r["gbps"], "family": fam,
+                           "roof": roof, "share": share})
+    if cpu_bw is None:
+        print("roofline.py: WARNING: no ceiling.cpu.read_bw; CPU rows were not checked", file=sys.stderr)
+    if violations:
+        print(f"roofline.py: REFUSING: {len(violations)} row(s) beyond what this machine can do; the byte or FLOP "
+              "accounting, or the cold-data rotation, is wrong:", file=sys.stderr)
+        for v in violations:
+            print(f"  {v}", file=sys.stderr)
+        sys.exit(1)
 
-    # Label the most and least efficient point of each family, plus the LM head.
+    plotted = [p for p in points if p["ai"] > 0]
+    # Label the most and least efficient point of each family.
     for key, _, _ in FAMILIES:
-        fam = [p for p in points if p["family"] == key and p["row"]["dtype"] in ("bf16", "f32")]
+        fam = [p for p in plotted if p["family"] == key and p["row"]["dtype"] in ("bf16", "f32")]
         if fam:
             for p in (max(fam, key=lambda q: q["share"]), min(fam, key=lambda q: q["share"])):
                 p["label"] = f"{short(p['row'])} ({100 * p['share']:.0f}%)"
 
     os.makedirs(args.out_dir, exist_ok=True)
-    plot(points, bw, fma, mma, "light", os.path.join(args.out_dir, "roofline.png"), meta)
-    plot(points, bw, fma, mma, "dark", os.path.join(args.out_dir, "roofline-dark.png"), meta)
+    if plotted:
+        plot(plotted, bw, fma, mma, "light", os.path.join(args.out_dir, "roofline.png"), meta)
+        plot(plotted, bw, fma, mma, "dark", os.path.join(args.out_dir, "roofline-dark.png"), meta)
 
     lines = [
-        "| kernel | dtype | FLOP/byte | µs | GB/s | GFLOP/s | roof GFLOP/s | share of roof |",
-        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| case | kernels | dtype | FLOP/byte | µs | GB/s | GFLOP/s | roof | share of roof |",
+        "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
-    for p in sorted(points, key=lambda q: (q["family"], q["row"]["name"], q["row"]["dtype"])):
+    for p in sorted(points, key=lambda q: (q["family"], q["row"]["case"])):
         r = p["row"]
-        lines.append(f"| `{r['name'][len('kernel.'):]}` | {r['dtype']} | {p['ai']:.2f} | {r['value']:.1f} | "
-                     f"{r['gbps']:.1f} | {r['gflops']:.1f} | {p['roof']:.0f} | {100 * p['share']:.0f}% |")
+        roof = f"{p['roof']:.1f} GB/s" if r["flops"] <= 0 else f"{p['roof']:.0f} GFLOP/s"
+        lines.append(f"| `{r['case']}` | {' + '.join(f'`{k}`' for k in r['kernels'])} | {r['dtype']} | "
+                     f"{p['ai']:.2f} | {r['value']:.1f} | {r['gbps']:.1f} | {r['gflops']:.1f} | {roof} | "
+                     f"{100 * p['share']:.0f}% |")
     os.makedirs(os.path.dirname(args.table) or ".", exist_ok=True)
     with open(args.table, "w") as f:
         f.write(f"Ceilings (measured): DRAM read {bw:.1f} GB/s, FMA {fma:.0f} GFLOP/s, "
-                f"SIMD-group MMA {mma:.0f} GFLOP/s.\n\n")
+                f"SIMD-group MMA {mma:.0f} GFLOP/s. Roof: MMA ceiling for rows that dispatch "
+                "`matmul_mma*`, FMA ceiling otherwise; rows with no FLOPs against the bandwidth.\n\n")
         f.write("\n".join(lines) + "\n")
-    print(f"roofline.py: {len(points)} kernels; wrote {args.out_dir}/roofline.png, roofline-dark.png, {args.table}")
+    print(f"roofline.py: {len(points)} kernels ({len(plotted)} plotted); wrote {args.out_dir}/roofline.png, "
+          f"roofline-dark.png, {args.table}")
 
 
 if __name__ == "__main__":

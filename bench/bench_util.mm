@@ -1,6 +1,7 @@
 #import <Foundation/Foundation.h>
 #import <IOKit/IOKitLib.h>
 #import <Metal/Metal.h>
+#include <mach/mach.h>
 #include <sys/sysctl.h>
 
 #include <cstdio>
@@ -56,6 +57,14 @@ std::string json_escape(const std::string& s) {
     out += c;
   }
   return out;
+}
+
+/// A BuildInfo dirty flag as JSON: true, false, or the string itself
+/// (build_info.cmake writes "unknown" when git status fails).
+std::string json_flag(const char* v) {
+  const std::string s = v;
+  if (s == "true" || s == "false") return s;
+  return "\"" + json_escape(s) + "\"";
 }
 
 }  // namespace
@@ -117,12 +126,76 @@ void print_meta(const char* program) {
       "\"build_type\":\"%s\",\"compiler\":\"%s\",\"thermal_state\":\"%s\"}\n",
       json_escape(program).c_str(), json_escape(m.model).c_str(), json_escape(m.cpu).c_str(),
       m.perf_cores, m.eff_cores, m.memory_gib, json_escape(m.os).c_str(), json_escape(m.gpu).c_str(),
-      m.gpu_cores, b.commit, b.dirty, b.minillm_commit, b.minillm_dirty, b.build_type, b.compiler,
-      thermal_state().c_str());
-  if (std::string(b.dirty) != "false") {
-    std::fprintf(stderr, "%s: WARNING: built from a dirty tree; do not quote these numbers\n", program);
-  }
+      m.gpu_cores, json_escape(b.commit).c_str(), json_flag(b.dirty).c_str(),
+      json_escape(b.minillm_commit).c_str(), json_flag(b.minillm_dirty).c_str(), json_escape(b.build_type).c_str(),
+      json_escape(b.compiler).c_str(), thermal_state().c_str());
   std::fflush(stdout);
+  const struct {
+    const char* what;
+    const char* dirty;
+  } trees[] = {{"this repo", b.dirty}, {"minillm (the CPU baseline's source)", b.minillm_dirty}};
+  for (const auto& t : trees) {
+    const std::string d = t.dirty;
+    if (d == "false") continue;
+    std::fprintf(stderr, "%s: WARNING: %s %s; do not quote these numbers\n", program, t.what,
+                 d == "true" ? "was a dirty tree at build time" : "had an unknown tree state (git status failed)");
+  }
+}
+
+double footprint_bytes() {
+  task_vm_info_data_t info;
+  mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
+  if (task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&info), &n) != KERN_SUCCESS) return 0;
+  return static_cast<double>(info.phys_footprint);
+}
+
+bool throttled(const std::string& thermal_state) {
+  return thermal_state == "serious" || thermal_state == "critical";
+}
+
+void print_end_meta(const char* program, const std::string& extra) {
+  const std::string state = thermal_state();
+  const bool hot = throttled(state);
+  std::printf("META {\"program\":\"%s\",\"thermal_state_end\":\"%s\",\"throttled\":%s%s}\n",
+              json_escape(program).c_str(), state.c_str(), hot ? "true" : "false", extra.c_str());
+  std::fflush(stdout);
+  std::fprintf(stderr, "%s: thermal state at end: %s\n", program, state.c_str());
+  if (hot) {
+    std::fprintf(stderr,
+                 "%s: WARNING: the run ended with thermal state %s, so the machine was throttling; do not "
+                 "quote these numbers\n",
+                 program, state.c_str());
+  }
+}
+
+bool parse_tuning_flag(int argc, char** argv, int& i) {
+  const std::string a = argv[i];
+  for (const TuningKnob& k : kTuningKnobs) {
+    if (a == k.flag && i + 1 < argc) {
+      ops::tuning().*k.field = std::atoi(argv[++i]);
+      return true;
+    }
+  }
+  return false;
+}
+
+std::string tuning_usage() {
+  std::string out;
+  for (const TuningKnob& k : kTuningKnobs) {
+    char line[256];
+    std::snprintf(line, sizeof(line), "  %-26s %s\n", (std::string(k.flag) + " N").c_str(), k.help);
+    out += line;
+  }
+  return out;
+}
+
+std::string tuning_json() {
+  std::string out = "{";
+  for (const TuningKnob& k : kTuningKnobs) {
+    if (out.size() > 1) out += ",";
+    out += "\"" + std::string(k.key) + "\":" + std::to_string(ops::tuning().*k.field);
+  }
+  return out + "}";
 }
 
 void emit(const std::string& name, double value, const std::string& unit, const Stats& s,

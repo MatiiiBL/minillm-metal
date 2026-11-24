@@ -1181,7 +1181,6 @@ void print_summary() {
                  "! = median more than %.0f%% below the best sample: probably contended; re-run on a quiet machine\n",
                  kShifted * 100);
   }
-  std::fprintf(stderr, "thermal state at end: %s\n", bench::thermal_state().c_str());
 }
 
 }  // namespace
@@ -1202,6 +1201,7 @@ int main() {
     cpu_read_ceiling(machine);
     print_summary();
     std::fprintf(stderr, "total time: %.1f s\n", std::chrono::duration<double>(Clock::now() - start).count());
+    bench::print_end_meta("mm_ceilings");
   } catch (const std::exception& e) {
     std::fprintf(stderr, "mm_ceilings: FAILED: %s\n", e.what());
     return 1;

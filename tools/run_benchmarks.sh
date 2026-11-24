@@ -6,17 +6,42 @@
 #   results/raw/<UTC timestamp>/<bench>.out   full output (META, BENCH, table)
 #   results/<bench>.jsonl                     META + BENCH lines of the latest run
 #
-# Refuses to run from a dirty tree unless ALLOW_DIRTY=1: a number has to be
-# traceable to a commit. Usage: tools/run_benchmarks.sh [ceilings|kernels|model ...]
+# Refuses to run unless both source trees are clean: this repo's and
+# minillm's (MINILLM_DIR, which the CPU baseline is built from), because a
+# number has to be traceable to two commits. ALLOW_DIRTY=1 overrides it for a
+# scratch run. Every WARNING a benchmark prints (dirty tree, a run that ended
+# throttled) is repeated on the terminal.
+#
+# Usage: tools/run_benchmarks.sh [ceilings|kernels|model ...]
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-if [[ -n "$(git status --porcelain)" && "${ALLOW_DIRTY:-0}" != "1" ]]; then
-  echo "run_benchmarks.sh: the tree is dirty; commit first (or ALLOW_DIRTY=1 for a scratch run)" >&2
+# check_clean <dir> <what>: refuses (exit 1) unless git says <dir> has no
+# changes, untracked files included, or ALLOW_DIRTY=1.
+check_clean() {
+  local dir="$1" what="$2" status
+  if ! status="$(git -C "$dir" status --porcelain 2>/dev/null)"; then
+    status="(git status failed: not a git checkout?)"
+  fi
+  if [[ -n "$status" ]]; then
+    if [[ "${ALLOW_DIRTY:-0}" == "1" ]]; then
+      echo "run_benchmarks.sh: WARNING: $what ($dir) is not clean; ALLOW_DIRTY=1, so this is a scratch run" >&2
+    else
+      echo "run_benchmarks.sh: $what ($dir) is not clean; commit first (or ALLOW_DIRTY=1 for a scratch run):" >&2
+      echo "$status" | head -10 >&2
+      exit 1
+    fi
+  fi
+}
+
+check_clean . "this repo"
+cmake --preset release >/dev/null
+minillm_dir="$(sed -n 's/^MINILLM_DIR:[A-Z]*=//p' build/release/CMakeCache.txt)"
+if [[ -z "$minillm_dir" ]]; then
+  echo "run_benchmarks.sh: cannot find MINILLM_DIR in build/release/CMakeCache.txt" >&2
   exit 1
 fi
-
-cmake --preset release >/dev/null
+check_clean "$minillm_dir" "minillm, the CPU baseline's source"
 cmake --build --preset release
 
 stamp="$(date -u +%Y%m%dT%H%M%SZ)"
@@ -43,5 +68,6 @@ for b in "${benches[@]}"; do
   echo "run_benchmarks.sh: $b -> $raw/$b.out" >&2
   "$bin" >"$raw/$b.out" 2>&1
   grep -E '^(META|BENCH) ' "$raw/$b.out" >"results/$b.jsonl"
+  grep -E 'WARNING' "$raw/$b.out" >&2 || true
 done
 echo "run_benchmarks.sh: done; raw output in $raw" >&2

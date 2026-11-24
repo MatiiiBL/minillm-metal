@@ -64,6 +64,7 @@ Options parse(int argc, char** argv) {
   Options o;
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
+    if (bench::parse_tuning_flag(argc, argv, i)) continue;  // the knob table, bench_util.h
     if (a == "--model" && i + 1 < argc) {
       o.model_dir = argv[++i];
     } else if (a == "--filter" && i + 1 < argc) {
@@ -72,21 +73,14 @@ Options parse(int argc, char** argv) {
       o.samples = std::max(3, std::atoi(argv[++i]));
     } else if (a == "--decode-steps" && i + 1 < argc) {
       o.decode_steps = std::max(4, std::atoi(argv[++i]));
-    } else if (a == "--mma-tile" && i + 1 < argc) {
-      minillm::metal::ops::tuning().mma_tile = std::atoi(argv[++i]);
-    } else if (a == "--matvec-max-m" && i + 1 < argc) {
-      minillm::metal::ops::tuning().matvec_max_m = std::atoi(argv[++i]);
-    } else if (a == "--matvec-simdgroups" && i + 1 < argc) {
-      minillm::metal::ops::tuning().matvec_simdgroups = std::atoi(argv[++i]);
-    } else if (a == "--attention-vblock" && i + 1 < argc) {
-      minillm::metal::ops::tuning().attention_vblock = std::atoi(argv[++i]);
     } else {
-      std::fprintf(stderr,
+      const bool help = a == "--help" || a == "-h";
+      std::fprintf(help ? stdout : stderr,
                    "usage: mm_bench_model [--model DIR] [--filter SUBSTRING] [--samples N] "
-                   "[--decode-steps N]\n"
-                   "       [--mma-tile N] [--matvec-max-m N] [--matvec-simdgroups N] [--attention-vblock N]\n"
-                   "  (the last four override ops::Tuning, for sweeps; 0 = default)\n");
-      std::exit(a == "--help" || a == "-h" ? 0 : 1);
+                   "[--decode-steps N] [tuning overrides]\n"
+                   "tuning overrides (ops::Tuning; 0 = the launcher's default), for sweeps:\n%s",
+                   bench::tuning_usage().c_str());
+      std::exit(help ? 0 : 1);
     }
   }
   return o;
@@ -289,9 +283,9 @@ int main(int argc, char** argv) {
                  std::to_string(bench::stats_of(gk).median * 1e3) + ",\"dispatches\":" + std::to_string(disp));
     }
   }
-  std::printf("META {\"program\":\"mm_bench_model\",\"thermal_state_end\":\"%s\",\"cpu_threads\":%d,"
-              "\"kernel_library_compile_ms\":%.1f}\n",
-              bench::thermal_state().c_str(), minillm::num_threads(), dev.kernel_library_compile_seconds() * 1e3);
-  std::fprintf(stderr, "mm_bench_model: thermal state at end: %s\n", bench::thermal_state().c_str());
+  char extra[128];
+  std::snprintf(extra, sizeof(extra), ",\"cpu_threads\":%d,\"kernel_library_compile_ms\":%.1f",
+                minillm::num_threads(), dev.kernel_library_compile_seconds() * 1e3);
+  bench::print_end_meta("mm_bench_model", extra + (",\"tuning\":" + bench::tuning_json()));
   return 0;
 }
