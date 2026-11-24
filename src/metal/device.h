@@ -26,6 +26,7 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <vector>
 
 namespace minillm::metal {
 
@@ -197,6 +198,15 @@ class Batch {
   double gpu_seconds() const;
   /// Dispatches recorded so far.
   std::size_t dispatches() const;
+
+  /// From now on (or, with false, no longer), record the pipeline name of
+  /// every dispatch, so a benchmark or a test can see which kernels an op
+  /// launched. Off by default, so the forward pass does not pay for it (a
+  /// reference-count update per set_pipeline is all it costs then).
+  void log_dispatches(bool on = true);
+  /// The pipeline name of each dispatch recorded while logging was on, in
+  /// order.
+  const std::vector<std::string>& dispatch_log() const;
 
  private:
   friend class Device;

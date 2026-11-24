@@ -24,6 +24,7 @@ using minillm::Shape;
 using minillm::Tensor;
 using minillm::metal::GTensor;
 using minillm::metal::ops::Impl;
+using minillm::metal::Batch;
 using minillm::metal::Device;
 using namespace minillm::metal::test;
 
@@ -239,6 +240,35 @@ TEST_CASE("every fast launch choice is correct: MMA tiles, matvec cutoff, SIMD-g
       }
     }
   }
+}
+
+TEST_CASE("the fast launchers dispatch matvec up to matvec_max_m and SIMD-group MMA above it") {
+  // What the benchmarks attribute a measurement to (docs/benchmarks.md): at
+  // SmolLM2's k = 576 the default cutoff sends m = 5..8 to the MMA kernel,
+  // not to matvec.
+  const auto kernels = [](std::int64_t m, const std::string& op) {
+    const GTensor x = zeros(Shape{m, 576});
+    const GTensor w = zeros(Shape{1536, 576}, DType::BF16);
+    const GTensor out = zeros(Shape{m, 1536});
+    const GTensor scratch = zeros(Shape{m, 1536});
+    Batch b = device().batch();
+    b.log_dispatches();
+    if (op == "matmul") gops::matmul(device(), b, x, w, out);
+    if (op == "add") gops::matmul_add(device(), b, x, w, out, out, scratch);
+    if (op == "swiglu") gops::matmul_swiglu(device(), b, x, w, w, out, scratch);
+    b.run();
+    return b.dispatch_log();
+  };
+  using V = std::vector<std::string>;
+  CHECK(gops::tuning().matvec_max_m == 4);
+  CHECK(kernels(1, "matmul") == V{"matvec_fast_bf16_m1"});
+  CHECK(kernels(4, "matmul") == V{"matvec_fast_bf16_m4"});
+  CHECK(kernels(5, "matmul") == V{"matmul_mma_bf16_32x32"});
+  CHECK(kernels(8, "matmul") == V{"matmul_mma_bf16_32x32"});
+  CHECK(kernels(1, "add") == V{"matvec_add_bf16_m1"});
+  CHECK(kernels(8, "add") == V{"matmul_mma_add_bf16_32x32"});
+  CHECK(kernels(1, "swiglu") == V{"matvec_swiglu_bf16_m1"});
+  CHECK(kernels(8, "swiglu") == V{"matmul_mma_bf16_32x32", "matmul_mma_bf16_32x32", "silu_mul_fast"});
 }
 
 TEST_CASE("matmul_add and matmul_swiglu match ref:: compositions, residual aliasing out") {

@@ -10,9 +10,11 @@
 #include <chrono>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 #include "metal/device.h"
 #include "metal/msl_sources.h"
@@ -151,16 +153,22 @@ std::uint32_t Device::max_threadgroup_memory_bytes() const {
 }
 
 Buffer Device::alloc(std::size_t bytes) const {
-  const std::size_t n = bytes == 0 ? 1 : bytes;
-  id<MTLBuffer> buffer = [impl_->device newBufferWithLength:n options:MTLResourceStorageModeShared];
-  if (buffer == nil) throw Error("Metal: cannot allocate a buffer of " + std::to_string(n) + " bytes");
-  // newBufferWithLength zero-fills, but the documentation does not promise
-  // it, so do it ourselves.
-  std::memset(buffer.contents, 0, n);
-  Buffer b;
-  b.impl_ = std::make_shared<Buffer::Impl>();
-  b.impl_->buffer = buffer;
-  return b;
+  // The pool matters: creating the buffer leaves an autoreleased reference
+  // to it, and a plain C++ main has no pool to drain, so without this one no
+  // buffer was ever freed (measured: phys_footprint grew 200 MB per 200 MB
+  // buffer allocated and dropped; with the pool it stays at 5 MB).
+  @autoreleasepool {
+    const std::size_t n = bytes == 0 ? 1 : bytes;
+    id<MTLBuffer> buffer = [impl_->device newBufferWithLength:n options:MTLResourceStorageModeShared];
+    if (buffer == nil) throw Error("Metal: cannot allocate a buffer of " + std::to_string(n) + " bytes");
+    // newBufferWithLength zero-fills, but the documentation does not promise
+    // it, so do it ourselves.
+    std::memset(buffer.contents, 0, n);
+    Buffer b;
+    b.impl_ = std::make_shared<Buffer::Impl>();
+    b.impl_->buffer = buffer;
+    return b;
+  }
 }
 
 Buffer Device::upload(const void* data, std::size_t bytes) const {
@@ -222,9 +230,17 @@ struct Batch::Impl {
   bool committed = false;
   bool waited = false;
   std::size_t dispatches = 0;
+  // The pipeline set last: dispatches are checked against its limit and
+  // logged under its name.
+  std::shared_ptr<Pipeline::Impl> pipeline;
+  bool logging = false;
+  std::vector<std::string> log;
 
-  // The pipeline set last; dispatches are checked against its limit.
-  std::string pipeline_name;
+  void dispatched() {
+    ++dispatches;
+    if (logging) log.push_back(pipeline ? pipeline->name : std::string("(no pipeline)"));
+  }
+
   std::uint64_t pipeline_max_threads = 0;  // 0: no pipeline set yet
 
   id<MTLComputeCommandEncoder> recording() const {
@@ -240,12 +256,12 @@ struct Batch::Impl {
   void check_group(const char* what, Size3 group_size) const {
     if (pipeline_max_threads == 0) throw Error(std::string("Batch::") + what + ": no pipeline set");
     if (group_size.x == 0 || group_size.y == 0 || group_size.z == 0) {
-      throw std::invalid_argument(std::string("Batch::") + what + ": pipeline '" + pipeline_name +
+      throw std::invalid_argument(std::string("Batch::") + what + ": pipeline '" + pipeline->name +
                                   "': a threadgroup extent is zero");
     }
     const std::uint64_t threads = group_size.x * group_size.y * group_size.z;
     if (threads > pipeline_max_threads) {
-      throw std::invalid_argument(std::string("Batch::") + what + ": pipeline '" + pipeline_name + "': " +
+      throw std::invalid_argument(std::string("Batch::") + what + ": pipeline '" + pipeline->name + "': " +
                                   std::to_string(threads) + " threads per threadgroup is over its " +
                                   std::to_string(pipeline_max_threads) + " (maxTotalThreadsPerThreadgroup)");
     }
@@ -277,8 +293,8 @@ Batch& Batch::operator=(Batch&&) noexcept = default;
 void Batch::set_pipeline(const Pipeline& pipeline) {
   if (pipeline.empty()) throw Error("Batch::set_pipeline: empty pipeline");
   [impl_->recording() setComputePipelineState:pipeline.impl_->state];
-  impl_->pipeline_name = pipeline.impl_->name;
   impl_->pipeline_max_threads = pipeline.impl_->state.maxTotalThreadsPerThreadgroup;
+  impl_->pipeline = pipeline.impl_;
 }
 
 void Batch::set_buffer(std::uint32_t index, const Buffer& buffer, std::size_t offset) {
@@ -310,7 +326,7 @@ void Batch::dispatch_groups(Size3 groups, Size3 group_size) {
   if (groups.x == 0 || groups.y == 0 || groups.z == 0) return;
   [impl_->recording() dispatchThreadgroups:MTLSizeMake(groups.x, groups.y, groups.z)
                      threadsPerThreadgroup:MTLSizeMake(group_size.x, group_size.y, group_size.z)];
-  ++impl_->dispatches;
+  impl_->dispatched();
 }
 
 void Batch::dispatch_threads(Size3 threads, Size3 group_size) {
@@ -318,7 +334,7 @@ void Batch::dispatch_threads(Size3 threads, Size3 group_size) {
   if (threads.x == 0 || threads.y == 0 || threads.z == 0) return;
   [impl_->recording() dispatchThreads:MTLSizeMake(threads.x, threads.y, threads.z)
                 threadsPerThreadgroup:MTLSizeMake(group_size.x, group_size.y, group_size.z)];
-  ++impl_->dispatches;
+  impl_->dispatched();
 }
 
 void Batch::commit() {
@@ -349,5 +365,9 @@ double Batch::gpu_seconds() const {
 }
 
 std::size_t Batch::dispatches() const { return impl_->dispatches; }
+
+void Batch::log_dispatches(bool on) { impl_->logging = on; }
+
+const std::vector<std::string>& Batch::dispatch_log() const { return impl_->log; }
 
 }  // namespace minillm::metal

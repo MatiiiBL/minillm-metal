@@ -1,6 +1,7 @@
 // The Metal harness: run-time compilation, dispatch, errors, timing.
 
 #include <doctest/doctest.h>
+#include <mach/mach.h>
 
 #include <cmath>
 #include <cstdint>
@@ -24,7 +25,35 @@ Device& device() {
   return d;
 }
 
+/// This process's physical footprint (what Activity Monitor calls Memory),
+/// in bytes. Shared MTLBuffers count toward it.
+double footprint_bytes() {
+  task_vm_info_data_t info;
+  mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
+  if (task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&info), &n) != KERN_SUCCESS) return 0;
+  return static_cast<double>(info.phys_footprint);
+}
+
 }  // namespace
+
+TEST_CASE("a buffer's memory is returned when its last handle goes, also after a batch used it") {
+  // A plain C++ program has no autorelease pool; an object Metal autoreleases
+  // would live until exit. mm_bench_kernels allocates ~200 MB per case and
+  // relies on getting it back.
+  Device& d = device();
+  constexpr std::size_t kBytes = std::size_t{64} << 20;
+  { Buffer warm = d.alloc(1 << 20); }
+  const double before = footprint_bytes();
+  for (int i = 0; i < 8; ++i) {
+    Buffer buf = d.alloc(kBytes);  // alloc zero-fills: every page touched
+    Batch b = d.batch();
+    b.set_buffer(0, buf);
+    b.run();
+  }
+  const double grown = footprint_bytes() - before;
+  MESSAGE("footprint grew " << grown / 1e6 << " MB over 8 x 64 MB allocated and dropped");
+  CHECK(grown < static_cast<double>(kBytes));  // a leak would be 8 x 64 MB
+}
 
 TEST_CASE("the default device is an Apple GPU with unified memory limits we can use") {
   Device& d = device();
@@ -97,6 +126,35 @@ TEST_CASE("asking for a kernel that does not exist throws, naming it") {
   } catch (const Error& e) {
     CHECK(std::string(e.what()).find("no_such_kernel") != std::string::npos);
   }
+}
+
+TEST_CASE("a batch logs the pipeline of each dispatch, only while asked to") {
+  Device& d = device();
+  Buffer x = d.alloc(64 * sizeof(float));
+  Buffer y = d.alloc(64 * sizeof(float));
+  const float a = 2.0f;
+  const std::uint32_t n = 64;
+  auto axpy = [&](Batch& b) {
+    b.set_buffer(0, x);
+    b.set_buffer(1, y);
+    b.set_value(2, a);
+    b.set_value(3, n);
+    b.dispatch_threads(Size3{n, 1, 1}, Size3{64, 1, 1});
+  };
+  Batch b = d.batch();
+  b.set_pipeline(d.kernel("harness_axpy"));
+  axpy(b);
+  CHECK(b.dispatch_log().empty());  // off by default
+  b.log_dispatches();
+  axpy(b);                          // the pipeline set before logging began
+  b.dispatch_groups(Size3{0, 1, 1}, Size3{64, 1, 1});  // an empty grid is no dispatch
+  b.set_pipeline(d.kernel("harness_axpy"));
+  axpy(b);
+  b.log_dispatches(false);
+  axpy(b);
+  CHECK(b.dispatches() == 4);
+  CHECK(b.dispatch_log() == std::vector<std::string>{"harness_axpy", "harness_axpy"});
+  b.run();
 }
 
 TEST_CASE("a committed batch refuses further recording") {
