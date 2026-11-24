@@ -114,7 +114,14 @@ void require_scratch(const char* op, const GTensor& scratch, const GTensor& out)
 enum class MatmulPath { kNaive, kMatvec, kMma };
 
 MatmulPath matmul_path(const MatmulParams& p) {
-  const int max_m = std::clamp(tuning().matvec_max_m, 1, 8);
+  // The matvec kernels take m <= matvec_max_m. By default that is m <= 4, and
+  // m <= 8 when the weight is narrow (n <= 960): an m = 5..8 MMA call is one
+  // row of 32x32 tiles, only n / 32 <= 30 threadgroups for the 10-core GPU.
+  // Measured at m = 8, cold weights (docs/kernels.md): matvec 2-3x faster at
+  // n = 576 (o_proj, down_proj), a tie at 960 (qkv), MMA 1.2-1.3x faster at
+  // n >= 1536 (the MLP, the LM head).
+  int max_m = tuning().matvec_max_m;
+  if (max_m < 1 || max_m > 8) max_m = p.n <= 960 ? 8 : 4;
   if (p.k % 8 == 0 && p.m <= static_cast<std::uint32_t>(max_m)) return MatmulPath::kMatvec;
   if (p.k % 32 == 0) return MatmulPath::kMma;
   if (p.k % 8 == 0 && p.m <= 8) return MatmulPath::kMatvec;
@@ -156,7 +163,7 @@ void record_mma(Device& d, Batch& b, const GTensor& x, const GTensor& w, const G
                 const MatmulParams& p, const GTensor* res) {
   // Tiles: 1 = 32x32, 2 = 64x32, 3 = 64x64 (BM x BN). By default the largest
   // tile that still gives the 10-core GPU enough threadgroups; the
-  // thresholds come from the tile sweep in docs/roofline.md (SmolLM2's
+  // thresholds come from the tile sweep recorded in commit d6f1f06 (SmolLM2's
   // projections at m = 16 to 512): 64x64 wins from ~72 threadgroups up,
   // 64x32 from ~32, but a 64-row tile wastes most of itself below m = 64
   // (and 64x64 below ~256), and below that the smaller tile wins.
@@ -531,7 +538,7 @@ void attention(Device& d, Batch& b, const GTensor& q, const GTensor& k_cache,
     };
 
     // Query rows per threadgroup (R): several rows of a sequence share every
-    // K/V load. Measured (docs/roofline.md): R = 2 is 5-6% faster than R = 1
+    // K/V load. Measured (commit 20e71cc): R = 2 is 5-6% faster than R = 1
     // in prefill, R = 4 is 21-38% slower; each extra row costs a shuffle and
     // an FMA chain per key, and those, not K/V traffic, bound this kernel.
     // R > 1 only without a cross-threadgroup split, within threadgroup memory.
@@ -554,7 +561,7 @@ void attention(Device& d, Batch& b, const GTensor& q, const GTensor& k_cache,
     splits = ceil_div(max_keys, chunk);
 
     // V rows loaded ahead per step: 8 wins or ties at every shape in the
-    // sweep (docs/roofline.md); the multi-row variants exist with 8 only.
+    // sweep (commit d6f1f06); the multi-row variants exist with 8 only.
     int vb = tuning().attention_vblock == 1 || tuning().attention_vblock == 4 || tuning().attention_vblock == 8
                  ? tuning().attention_vblock
                  : 8;

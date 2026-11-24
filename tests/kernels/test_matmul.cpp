@@ -212,7 +212,8 @@ TEST_CASE("every fast launch choice is correct: MMA tiles, matvec cutoff, SIMD-g
   // matvec_max_m 1..8, m = 1, 2, 3-4 and 5-8 reach the matvec kernels' NM =
   // 1, 2, 4 and 8 instances (m = 3, 5, 6, 7 with a partial row group), and
   // each m <= 8 also reaches the MMA tiles once max_m is below it; m > 8
-  // runs only the MMA tiles. k = 40, 48, 88 (8, 16, 24 mod 32) rule the MMA
+  // runs only the MMA tiles; max_m 0 is the launcher's own rule (8 for n <=
+  // 960, else 4). k = 40, 48, 88 (8, 16, 24 mod 32) rule the MMA
   // kernels out, so there m <= 8 takes the matvec kernels at any max_m (f32
   // and bf16 only: a Q8_0 row is whole 32-element blocks).
   const Case cases[] = {{1, 576, 576}, {3, 96, 64},    {8, 1536, 576}, {9, 576, 576},
@@ -227,7 +228,7 @@ TEST_CASE("every fast launch choice is correct: MMA tiles, matvec cutoff, SIMD-g
       const MatmulCase plain = make_case(c.m, c.n, c.k, dtype, seed);
       const FusedCase fused = make_fused_case(c.m, c.n, c.k, dtype, seed + 1000);
       for (const int tile : {1, 2, 3}) {
-        for (const int max_m : {1, 2, 3, 4, 5, 6, 7, 8}) {
+        for (const int max_m : {0, 1, 2, 3, 4, 5, 6, 7, 8}) {
           for (const int sgs : {1, 2, 4, 8}) {
             gops::tuning().mma_tile = tile;
             gops::tuning().matvec_max_m = max_m;
@@ -244,13 +245,13 @@ TEST_CASE("every fast launch choice is correct: MMA tiles, matvec cutoff, SIMD-g
 
 TEST_CASE("the fast launchers dispatch matvec up to matvec_max_m and SIMD-group MMA above it") {
   // What the benchmarks attribute a measurement to (docs/benchmarks.md): at
-  // SmolLM2's k = 576 the default cutoff sends m = 5..8 to the MMA kernel,
-  // not to matvec.
-  const auto kernels = [](std::int64_t m, const std::string& op) {
+  // SmolLM2's k = 576 the default cutoff sends m = 5..8 to the MMA kernel for
+  // a wide weight (n = 1536) and to matvec for a narrow one (n = 576).
+  const auto kernels = [](std::int64_t m, const std::string& op, std::int64_t n = 1536) {
     const GTensor x = zeros(Shape{m, 576});
-    const GTensor w = zeros(Shape{1536, 576}, DType::BF16);
-    const GTensor out = zeros(Shape{m, 1536});
-    const GTensor scratch = zeros(Shape{m, 1536});
+    const GTensor w = zeros(Shape{n, 576}, DType::BF16);
+    const GTensor out = zeros(Shape{m, n});
+    const GTensor scratch = zeros(Shape{m, n});
     Batch b = device().batch();
     b.log_dispatches();
     if (op == "matmul") gops::matmul(device(), b, x, w, out);
@@ -260,7 +261,7 @@ TEST_CASE("the fast launchers dispatch matvec up to matvec_max_m and SIMD-group 
     return b.dispatch_log();
   };
   using V = std::vector<std::string>;
-  CHECK(gops::tuning().matvec_max_m == 4);
+  CHECK(gops::tuning().matvec_max_m == 0);
   CHECK(kernels(1, "matmul") == V{"matvec_fast_bf16_m1"});
   CHECK(kernels(4, "matmul") == V{"matvec_fast_bf16_m4"});
   CHECK(kernels(5, "matmul") == V{"matmul_mma_bf16_32x32"});
@@ -269,6 +270,11 @@ TEST_CASE("the fast launchers dispatch matvec up to matvec_max_m and SIMD-group 
   CHECK(kernels(8, "add") == V{"matmul_mma_add_bf16_32x32"});
   CHECK(kernels(1, "swiglu") == V{"matvec_swiglu_bf16_m1"});
   CHECK(kernels(8, "swiglu") == V{"matmul_mma_bf16_32x32", "matmul_mma_bf16_32x32", "silu_mul_fast"});
+  CHECK(kernels(5, "matmul", 576) == V{"matvec_fast_bf16_m8"});
+  CHECK(kernels(8, "matmul", 960) == V{"matvec_fast_bf16_m8"});
+  CHECK(kernels(8, "add", 576) == V{"matvec_add_bf16_m8"});
+  CHECK(kernels(9, "add", 576) == V{"matmul_mma_add_bf16_32x32"});
+  CHECK(kernels(8, "matmul", 992) == V{"matmul_mma_bf16_32x32"});
 }
 
 TEST_CASE("matmul_add and matmul_swiglu match ref:: compositions, residual aliasing out") {

@@ -73,7 +73,7 @@ struct TuningKnob {
 };
 // One line per knob; both mm_bench_kernels and mm_bench_model accept them all.
 inline constexpr TuningKnob kTuningKnobs[] = {
-    {"--matvec-max-m", "matvec_max_m", &ops::Tuning::matvec_max_m, "m <= N runs the matvec kernels (1..8)"},
+    {"--matvec-max-m", "matvec_max_m", &ops::Tuning::matvec_max_m, "m <= N runs the matvec kernels (1..8; default 4, or 8 when n <= 960)"},
     {"--matvec-simdgroups", "matvec_simdgroups", &ops::Tuning::matvec_simdgroups, "SIMD-groups per matvec threadgroup"},
     {"--mma-tile", "mma_tile", &ops::Tuning::mma_tile, "MMA tile: 1 = 32x32, 2 = 64x32, 3 = 64x64"},
     {"--attention-simdgroups", "attention_simdgroups", &ops::Tuning::attention_simdgroups, "split-K SIMD-groups per attention threadgroup"},

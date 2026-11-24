@@ -31,7 +31,8 @@ The fast kernels' launch choices are exposed in `ops::Tuning`, and the tests
 sweep them, so a configuration a benchmark picks is one that has been tested:
 
 - `test_matmul` runs `matmul`, `matmul_add` and `matmul_swiglu` at every
-  combination of `mma_tile` 1-3, `matvec_max_m` 1-8 and `matvec_simdgroups`
+  combination of `mma_tile` 1-3, `matvec_max_m` 0 (the launcher's rule) and
+  1-8, and `matvec_simdgroups`
   1, 2, 4, 8, for every weight format, on shapes that reach every MMA tile
   and the matvec kernels' NM = 1, 2, 4, 8 instances (full and partial row
   groups), plus k = 8, 16, 24 mod 32, where m <= 8 takes the matvec kernels

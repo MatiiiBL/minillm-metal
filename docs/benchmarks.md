@@ -70,10 +70,11 @@ sequence in batched decode (`batch.*`, m = 2, 4, 8, 16, 32), the prompt at
 prefill (`prefill.*`, m = 128, 512). The LM head only ever sees one row per
 sequence, so prefill's LM head is `decode.lm_head.m1`. Decode and batched
 decode `rope_store_kv` write position 127; prefill writes positions 0..m-1.
-Which kernel a call becomes depends on m (matvec up to
-`Tuning::matvec_max_m` = 4, SIMD-group MMA above it; `matmul_swiglu` is one
-`matvec_swiglu` dispatch at decode and two MMA matmuls plus `silu_mul` above
-it), and every row says which: see "kernels" below.
+Which kernel a call becomes depends on m and n (matvec up to m = 4, and up
+to m = 8 for a weight of n <= 960 rows; SIMD-group MMA above; see
+`matmul_path` in src/metal/ops.cpp; `matmul_swiglu` is one `matvec_swiglu`
+dispatch on the matvec path and two MMA matmuls plus `silu_mul` above it),
+and every row says which: see "kernels" below.
 
 Attention, f32, SmolLM2's 9/3 heads of 64, `start_pos` = context − n:
 

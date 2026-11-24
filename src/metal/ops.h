@@ -49,7 +49,7 @@ void matmul_add(Device& d, Batch& b, const GTensor& x, const GTensor& w, const G
                 const GTensor& out, const GTensor& scratch, Impl impl = Impl::kFast);
 
 /// out = silu(x · w_gateᵀ) * (x · w_upᵀ): the SwiGLU MLP's first half. kFast
-/// with m <= Tuning::matvec_max_m runs it as one kernel (both weight rows
+/// on the matvec path (m <= Tuning::matvec_max_m) runs it as one kernel (both weight rows
 /// streamed together, silu in the epilogue); otherwise it is two matmuls and
 /// silu_mul, with the up projection in scratch [m, n].
 void matmul_swiglu(Device& d, Batch& b, const GTensor& x, const GTensor& w_gate,
@@ -92,7 +92,7 @@ void attention(Device& d, Batch& b, const GTensor& q, const GTensor& k_cache,
 /// the pipeline can launch (Pipeline::max_threads() / 32), so no value can
 /// make a dispatch that silently does nothing.
 struct Tuning {
-  int matvec_max_m = 4;          ///< m <= this uses the matvec kernels (1..8); measured crossover
+  int matvec_max_m = 0;          ///< m <= this uses the matvec kernels (1..8); default 4, or 8 for n <= 960
   int matvec_simdgroups = 0;     ///< SIMD-groups per matvec threadgroup (default 2; 1..32)
   int mma_tile = 0;              ///< 1: 32x32, 2: 64x32, 3: 64x64
   int attention_simdgroups = 0;  ///< split-K SIMD-groups per attention threadgroup

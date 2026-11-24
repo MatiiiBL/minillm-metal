@@ -37,6 +37,44 @@ system busy.
   MLP's first half. Each saves a dispatch and a round trip of the activation
   through memory.
 
+### matvec or MMA
+
+Up to m = 4 the matvec kernels win everywhere. For m = 5..8 it depends on
+the weight's width: an MMA call is then one row of 32x32 tiles, n / 32
+threadgroups, and a narrow weight cannot fill the 10-core GPU with them.
+Measured at m = 8 with cold weights (`mm_bench_kernels --filter m8.`, BF16,
+median µs, 4 interleaved rounds, release, quiet machine):
+
+| op (n x k) | MMA | matvec |
+| --- | ---: | ---: |
+| o_proj (576 x 576), with the residual | 32.2 | 16.8 |
+| down_proj (576 x 1536), with the residual | 82.9 | 29.7 |
+| qkv (960 x 576) | 32.5 | 32.5 |
+| swiglu (2 x 1536 x 576) | 83.2 | 103.2 |
+| lm_head (49152 x 576) | 874 | 1124 |
+
+F32 and Q8_0 follow the same pattern. So the launcher takes matvec up to
+m = 8 when n <= 960 and up to m = 4 otherwise (`matmul_path`,
+`Tuning::matvec_max_m` = 0); an explicit `matvec_max_m` is a plain cutoff.
+The same under-occupation remains for m = 9..32 on o_proj and down_proj
+(batched decode at B = 16 and 32), where the matvec kernels do not reach;
+splitting k across threadgroups would be the fix, and is not done.
+
+### A Q8_0 layout that did not pay
+
+minillm stores Q8_0 as 34-byte blocks (an f16 scale, then 32 int8), so
+8-byte quant loads are only 2-byte aligned, and Q8_0 decode matvecs stream at
+fewer GB/s than BF16 ones. A split layout (every row's quants contiguous and
+32-byte aligned, the scales in a separate array, repacked at upload,
+lossless) was built with every Q8_0 kernel in both layouts and tested
+bit-identical. Measured against blocks (interleaved, 4 rounds, quiet
+machine), it won nowhere at the kernel level: the decode matvecs moved
+-6% to +12% with mixed signs, inside the noise. End to end, Q8_0 decode tok/s
+moved 0.95x to 1.08x. The GB/s gap is a size effect instead: in the same
+runs every format's matvec gets more GB/s the larger its weight (a Q8_0
+projection is half a BF16 one). So the GPU keeps minillm's bytes unchanged,
+and the split layout is not merged (branch `worktree-wf_766cf9af-2d0-8`).
+
 ## matmul — the prefill-shaped matmul (`kernels/matmul.metal`)
 
 For m > 8: tiled for the SIMD-group matrix unit.
