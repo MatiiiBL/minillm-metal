@@ -105,6 +105,38 @@ In short ([docs/roofline.md](docs/roofline.md) has the details):
   Under sustained load the GPU's lead is larger than these numbers say,
   except in batched decode, where the GPU slowed about as much.
 
+### Performance pass, December 2026: where the decode overhead is not
+
+The table above puts about 0.5 ms per batch-1 decode step outside GPU
+execution. A profile of one Q8_0 step at context 128 (release build,
+host clock around each phase) found encoding the 274 dispatches takes
+~105 us, committing ~4 us, and the wait ~270 us longer than the GPU's own
+execution time. A natural fix is to commit one command buffer per layer,
+so the GPU starts on layer 0 while the host encodes the rest. It was
+implemented (`ae30211`), passed the full ASan + Metal-validation suite,
+and was then measured against `48b3cd6`, both binaries interleaved, GPU
+only, 3 runs x 5 samples each, median of runs:
+
+| workload (GPU tok/s) | before | after | change |
+| --- | ---: | ---: | ---: |
+| decode b1, ctx 16, Q8_0 | 388.1 | 393.7 | +1.4% |
+| decode b1, ctx 128, Q8_0 | 387.0 | 391.8 | +1.2% |
+| decode b1, ctx 512, Q8_0 | 365.7 | 364.8 | -0.2% |
+| decode b1, ctx 16, BF16 | 267.4 | 262.3 | -1.9% |
+| decode b1, ctx 128, BF16 | 257.9 | 259.4 | +0.5% |
+| decode b1, ctx 512, BF16 | 241.6 | 246.2 | +1.9% |
+| prefill 16, BF16 | 2,006 | 1,958 | -2.4% |
+| prefill 128, BF16 | 7,165 | 7,136 | -0.4% |
+| prefill 512, BF16 | 8,471 | 8,416 | -0.7% |
+
+Within noise for decode and slightly worse for prefill, so it was
+reverted (`3f35775`). An earlier, larger saving (150-500 us per step) was
+measured at load average 8-10 and is a contention effect, not a property
+of the code. What is left of the overhead is the wait itself (command
+buffer completion and wake-up), which encoding order cannot hide. These
+runs did not use the quiet gate of `tools/run_benchmarks.sh` (load
+average 1.8-2.2), so they are A/B comparisons, not headline numbers.
+
 ## What is in it
 
 - **Kernels** (`kernels/*.metal`, compiled at run time). As in minillm,
