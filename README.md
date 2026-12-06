@@ -122,7 +122,7 @@ In short ([docs/roofline.md](docs/roofline.md) has the details):
   BF16 and Q8_0 weights are dequantized in registers or threadgroup memory.
   [docs/kernels.md](docs/kernels.md)
 - **The model** (`src/model/gpu_model.*`): minillm's forward pass, one
-  command buffer per pass, with batched decoding of several sequences.
+  command buffer per layer, committed as recorded, with batched decoding of several sequences.
 - **Correctness**, at minillm's own tolerances (its `tolerances.h`,
   compiled in unchanged):
   - every kernel against minillm's `ref::` on random inputs, and against
