@@ -1,5 +1,12 @@
 # minillm-metal
 
+**Hand-written Metal kernels for a 135M-parameter LLM on an Apple M4, measured against the chip's own roofline: 3.5x the CPU engine in prefill, while batch-1 decode, bound by the same memory bandwidth, ties or loses.**
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/roofline-dark.png">
+  <img alt="Roofline of 153 GPU kernel measurements against the measured DRAM bandwidth and MMA/FMA ceilings: decode matvecs near the bandwidth slope, prefill matmuls at 1.3-2.3 TFLOP/s (about 2 at 512 tokens) under the 3.64 TFLOP/s MMA ceiling." src="docs/roofline.png">
+</picture>
+
 A Metal GPU backend for [minillm](#minillm), a small C++20 LLM inference
 engine. It implements every kernel of SmolLM2-135M's forward pass (Llama
 architecture, F32/BF16/Q8_0 weights, fp32 compute) in MSL. Each kernel is
@@ -69,12 +76,7 @@ engine would gain from batching too.
 
 Measured ceilings: DRAM read 114.4 GB/s (GPU) and 115.9 GB/s (CPU, 10
 threads; 73.4 with 4); fp32 SIMD-group MMA 3.64 TFLOP/s; fp32 FMA 3.54
-TFLOP/s.
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/roofline-dark.png">
-  <img alt="Roofline of 153 GPU kernel measurements against the measured DRAM bandwidth and MMA/FMA ceilings: decode matvecs near the bandwidth slope, prefill matmuls at 1.3-2.3 TFLOP/s (about 2 at 512 tokens) under the 3.64 TFLOP/s MMA ceiling." src="docs/roofline.png">
-</picture>
+TFLOP/s. The roofline figure at the top plots every kernel against these ceilings.
 
 In short ([docs/roofline.md](docs/roofline.md) has the details):
 
