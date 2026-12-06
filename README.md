@@ -197,6 +197,19 @@ tools/roofline.py              # docs/roofline.png, docs/roofline-dark.png, resu
 Run them on a quiet, cool machine only, with no other GPU or CPU work; the
 script waits for one. See [docs/benchmarks.md](docs/benchmarks.md).
 
+## Tech stack
+
+- **GPU:** Metal Shading Language kernels, compiled at run time; Metal API
+  from Objective-C++ (`src/metal/device.mm`)
+- **Host:** C++20, CMake + Ninja presets (`asan`, `debug`, `release`),
+  AppleClang
+- **Tests:** doctest, ASan + UBSan, Metal API and shader validation;
+  PyTorch golden data from minillm's oracle
+- **Tools:** Python 3 (benchmark merging, summary tables), matplotlib
+  (roofline plot), shell scripts for the quiet-machine gate and contention
+  watcher
+- **Hardware:** Apple M4 MacBook Air (10-core GPU, 16 GB unified memory)
+
 ## Layout
 
 ```
