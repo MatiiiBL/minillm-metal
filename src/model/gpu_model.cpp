@@ -337,23 +337,11 @@ std::span<const float> GpuModel::forward_batch(std::span<const std::int32_t> tok
 
   PassStats stats;
   Batch b = d.batch();
-  std::vector<Batch> in_flight;
-  auto submit = [&]() {
-    b.commit();
-    in_flight.push_back(std::move(b));
-    b = d.batch();
-  };
-  auto drain = [&]() {
-    for (Batch& done : in_flight) {
-      done.wait();
-      stats.dispatches += done.dispatches();
-      stats.gpu_seconds += done.gpu_seconds();
-    }
-    in_flight.clear();
-  };
   auto flush = [&]() {
-    submit();
-    drain();
+    b.run();
+    stats.dispatches += b.dispatches();
+    stats.gpu_seconds += b.gpu_seconds();
+    b = d.batch();
   };
 
   ops::embedding(d, b, m.embed, ids, h, k);
@@ -373,12 +361,6 @@ std::span<const float> GpuModel::forward_batch(std::span<const std::int32_t> tok
     ops::rmsnorm(d, b, h, lw.post_norm, c.rms_norm_eps, x, k);
     ops::matmul_swiglu(d, b, x, lw.w_gate, lw.w_up, gate, up, k);
     ops::matmul_add(d, b, gate, lw.w_down, h, h, tmp, k);
-    // One command buffer per layer, committed as soon as it is recorded: the
-    // GPU starts on layer 0 while the host still encodes the rest, and the
-    // queue runs the buffers in order, so results are unchanged. Measured on
-    // batch-1 Q8_0 decode: 150-500 us less host overhead per step than one
-    // buffer per pass (README, "Changes after bcf06ad").
-    submit();
   }
 
   // The last row of each sequence through the final norm and the LM head.
@@ -395,7 +377,9 @@ std::span<const float> GpuModel::forward_batch(std::span<const std::int32_t> tok
     ops::rmsnorm(d, b, last, m.final_norm, c.rms_norm_eps, last, k);
   }
   ops::matmul(d, b, last, m.lm_head, logits, k);
-  flush();
+  b.run();
+  stats.dispatches += b.dispatches();
+  stats.gpu_seconds += b.gpu_seconds();
 
   m.seq_len = start_pos + n;
   m.active_seqs = n_seqs;

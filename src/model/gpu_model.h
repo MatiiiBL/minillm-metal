@@ -6,11 +6,8 @@
 // each with its own KV cache, so decoding n_seqs sequences costs one pass
 // over the weights instead of n_seqs.
 //
-// One forward pass is one command buffer per layer (the embedding rides in
-// layer 0's, the final norm and LM head in their own), each committed as
-// soon as it is recorded so the GPU starts while the host still encodes;
-// the queue runs them in order and the pass waits once at the end. Per
-// layer (fast kernels):
+// One forward pass is ONE command buffer: every dispatch of every layer is
+// recorded, committed once, and waited on once. Per layer (fast kernels):
 //
 //   x   = rmsnorm(h)                          rmsnorm_fast
 //   qkv = x · [Wq; Wk; Wv]ᵀ                   one matmul (weights fused at load)
@@ -95,7 +92,7 @@ class GpuModel {
   /// What the last forward pass cost.
   struct PassStats {
     std::size_t dispatches = 0;  ///< kernels recorded
-    double gpu_seconds = 0;      ///< sum of its command buffers' GPU execution times (gaps between them excluded)
+    double gpu_seconds = 0;      ///< GPU execution time of its command buffer(s)
     double wall_seconds = 0;     ///< forward() call to return, host clock
   };
   const PassStats& last_pass() const;
