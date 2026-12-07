@@ -269,7 +269,10 @@ docs/         kernels, testing, benchmarks, roofline
 
 ## minillm
 
-minillm is not vendored. CMake builds it out of tree from `MINILLM_DIR`
+minillm is public at
+[MatiiiBL/LLM-inference-engine](https://github.com/MatiiiBL/LLM-inference-engine);
+everything in `results/` was measured with its commit `bb17595`. It is not
+vendored. CMake builds it out of tree from `MINILLM_DIR`
 into this build directory, with its own compile flags. This repo reuses,
 unchanged:
 
