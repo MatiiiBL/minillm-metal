@@ -35,7 +35,7 @@ mv "$tmp/repo/tools/watch_contention.sh" "$tmp/repo/tools/watch_contention.real.
 cat >"$tmp/repo/tools/watch_contention.sh" <<'STUB'
 #!/usr/bin/env bash
 if [[ -z "${STUB_CONTENDERS:-}" ]]; then exec bash "$(dirname "$0")/watch_contention.real.sh" "$@"; fi
-for ((i = 0; i < STUB_CONTENDERS; i++)); do echo "$(date +%s) stub_contender(99.0%)"; done
+for ((i = 0; i < STUB_CONTENDERS; i++)); do echo "$(date +%s) stub_limit$2(99.0%)"; done
 while kill -0 "$1" 2>/dev/null; do sleep 0.1; done
 STUB
 chmod +x "$tmp/repo/tools/watch_contention.sh"
@@ -144,6 +144,13 @@ printf 'MINILLM_DIR:PATH=%s\n' "$tmp/minillm" >"$tmp/repo/build/release/CMakeCac
 echo "z" >"$tmp/repo/new-file"
 run 1 "this repo has an untracked file: refuses"
 rm "$tmp/repo/new-file"
+
+# WATCH_LIMIT reaches the watcher (the stub names its contender after it).
+sleep 1
+run 0 "WATCH_LIMIT is passed to the watcher" RUNS=1 MAX_ATTEMPTS=1 STUB_CONTENDERS=3 ALLOW_CONTENDED=1 WATCH_LIMIT=7
+latest="$(ls -d "$tmp/repo/results/raw/"* | tail -1)"
+grep -q '"contenders":"[^"]*stub_limit7' "$latest/kernels.run1.out" && grep -q '"watch_limit":7' "$latest/kernels.run1.out" ||
+  { echo "FAIL: WATCH_LIMIT=7 did not reach the watcher and the META"; fails=$((fails + 1)); }
 
 # Two samples are not contention (the script's threshold is 3): kept as is.
 sleep 1
