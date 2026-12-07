@@ -351,10 +351,15 @@ class ResultsSummaryTest(unittest.TestCase):
     def test_a_prefill_row_without_a_cpu_row_shows_dashes(self):
         # `mm_bench_model --no-cpu` output: this used to raise TypeError (fmt(c['value']) on None)
         # and write no summary at all.
-        self.model = [model_row("model.prefill.bf16.n128", "gpu", 4000.0, tokens=128, gpu_exec_ms=27.806367744)]
+        self.model = [model_row("model.prefill.bf16.n128", "gpu", 4000.0, tokens=128, gpu_exec_ms=27.806367744),
+                      model_row("model.prefill.bf16.n256", "gpu", 4000.0, tokens=256, gpu_exec_ms=55.6,
+                                run_thermal=["nominal", "fair", "nominal"])]
         p = self.run_summary()
         self.assertEqual(p.returncode, 0, p.stderr)
-        self.assertEqual(cells(section(p.summary, "BF16"), "128")[1:3], ["-", "-"])
+        bf16 = section(p.summary, "BF16")
+        self.assertEqual(cells(bf16, "128")[1:3], ["-", "-"])
+        self.assertEqual(cells(bf16, "128")[5], "-")  # no ratio, and nominal: no mark
+        self.assertEqual(cells(bf16, "256")[5], "- †")  # warm: the mark stays without a ratio
 
     def test_a_row_some_run_measured_warm_gets_a_dagger(self):
         self.model = (decode("bf16", 16, 1, 200.0, 250.0, 3.4,  # one of the GPU's runs ended "fair"
