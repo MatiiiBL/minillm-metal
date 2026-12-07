@@ -21,7 +21,8 @@ SIMD-group MMA ceiling (on GPU execution time).** It is 3.5-3.9x in all
 three weight formats. Single-sequence decode is another story: a tie in
 BF16 (254 against 252 tok/s) and a loss in Q8_0 (383 against 428, 0.89x).
 Both engines stream the same weights from the same unified memory, whose
-measured ceiling is 114 GB/s for the GPU and 116 GB/s for the CPU, and the
+measured ceiling is 114 GB/s for the GPU and 116 GB/s for the CPU (73 GB/s
+on 4 threads, where minillm runs all of decode but the LM head), and the
 GPU's faster kernels lose their lead to about 0.5 ms per token of
 command-buffer and host round-trip overhead (0.48 ms in Q8_0, more than a
 third of its 1.3 ms bandwidth floor). With 32 sequences decoded together
