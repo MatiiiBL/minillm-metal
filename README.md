@@ -176,8 +176,8 @@ average 1.8-2.2), so they are A/B comparisons, not headline numbers.
   [docs/testing.md](docs/testing.md)
 - **Benchmarks** (release build only):
   - `mm_ceilings`: the ceilings;
-  - `mm_bench_kernels`: every kernel the forward pass dispatches, at its
-    shapes, with cold data;
+  - `mm_bench_kernels`: every kernel the forward pass dispatches except
+    `gather_rows` (a row copy), at its shapes, with cold data;
   - `mm_bench_model`: the whole model, CPU engine against GPU.
 
   `tools/run_benchmarks.sh` runs them three times each on a machine it has
@@ -260,7 +260,8 @@ src/model/    GpuModel: the forward pass
 tests/        doctest: every kernel vs ref:: and torch, the model vs torch and the CPU engine
 bench/        mm_ceilings, mm_bench_kernels, mm_bench_model, mm_thermal_state
 tools/        run_benchmarks.sh, merge_runs.py, quiet_gate.sh, watch_contention.sh,
-              results_summary.py, roofline.py (+ their tests)
+              results_summary.py, roofline.py (+ test_run_benchmarks.sh,
+              test_merge_runs.py, test_roofline.py)
 results/      the merged benchmark output the numbers come from; superseded/ earlier runs;
               heat/ and short-prefill/ the runs behind two measurement caveats
 docs/         kernels, testing, benchmarks, roofline
