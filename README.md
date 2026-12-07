@@ -107,7 +107,7 @@ In short ([docs/roofline.md](docs/roofline.md) has the details):
 
 ### Performance pass, December 2026: where the decode overhead is not
 
-The table above puts about 0.5 ms per batch-1 decode step outside GPU
+The table above puts about 0.4 ms per batch-1 decode step outside GPU
 execution. A profile of one Q8_0 step at context 128 (release build,
 host clock around each phase) found encoding the 274 dispatches takes
 ~105 us, committing ~4 us, and the wait ~270 us longer than the GPU's own
