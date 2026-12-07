@@ -1,6 +1,6 @@
 # minillm-metal
 
-**Hand-written Metal kernels for a 135M-parameter LLM on an Apple M4, measured against the chip's own roofline: 3.5x the CPU engine in 512-token prefill, while batch-1 decode, bound by the same memory bandwidth, ties in BF16, loses in Q8_0 and wins a little in F32 (1.16x).**
+**Hand-written Metal kernels for a 135M-parameter LLM on an Apple M4, measured against the chip's own roofline: 3.5x the CPU engine in 512-token prefill, while batch-1 decode, streaming the same weights from the same memory, ties in BF16, loses in Q8_0 and wins a little in F32 (1.16x).**
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/roofline-dark.png">
@@ -33,17 +33,17 @@ Every number in this README comes from the release build of commit
 `bcf06ad` on an Apple M4 MacBook Air (Mac16,12, 10-core GPU, 4P + 6E CPU,
 16 GB, macOS 27.0.1), each benchmark run three times from a quiet machine
 at thermal state nominal, except three kinds. The December performance
-pass compares an experimental build with `48b3cd6` (the same benchmarked
-code as `bcf06ad`), without the quiet gate; its output is not committed.
-The heat figures under
-"Measured cool" come from the earlier harness at commit `ced6f62`, in
-single runs or medians of three, some on a deliberately warm machine (`results/heat/`,
+pass compares an experimental build against `48b3cd6` (the same
+benchmarked code as `bcf06ad`), without the quiet gate; its output is not
+committed. The heat figures under "Measured cool" come from the earlier
+harness at commit `ced6f62`, in single runs or medians of three, some on a
+deliberately warm machine (`results/heat/`,
 `results/superseded/20261124T035113Z`). The 16-token Q8_0 spread comes
 from three hand-run `bcf06ad` processes (`results/short-prefill/`). The
 merged output is in `results/*.jsonl` (the per-run raw files are not
 committed), tabulated by `tools/results_summary.py` and
-`tools/roofline.py`; the machine, both commits, the thermal state of every
-run and what the contention watcher saw are in those files' `META` lines.
+`tools/roofline.py`; the machine, both commits (this repo's and
+minillm's), the thermal state of every run and what the contention watcher saw are in those files' `META` lines.
 
 ## Results
 
@@ -104,10 +104,9 @@ In short ([docs/roofline.md](docs/roofline.md) has the details):
 - **Measured cool.** On this fanless Air a few minutes of sustained load
   slow the CPU engine by up to ~50% (F32 prefill at 128 tokens: 1,109
   tok/s after BF16 and Q8_0, 2,258 alone) while the GPU loses 0-3% in
-  prefill from 128 tokens on and in batch-1 decode (12-14% in Q8_0 decode
-  at batch 32; its bimodal 16- and 64-token passes move too much between
-  processes to tell). An earlier
-  harness measured Q8_0 and F32 on a hot CPU and overstated their ratios
+  prefill of 128 tokens or more and in batch-1 decode (12-14% in Q8_0
+  decode at batch 32; the GPU's bimodal 16- and 64-token passes move too
+  much between processes to tell). An earlier harness measured Q8_0 and F32 on a hot CPU and overstated their ratios
   (6.2x for F32 prefill; Q8_0 decode a GPU "win"); every format now runs
   in its own process from thermal state nominal
   ([docs/benchmarks.md](docs/benchmarks.md), "Heat"; `results/heat/`).
@@ -116,8 +115,9 @@ In short ([docs/roofline.md](docs/roofline.md) has the details):
 
 ### Performance pass, December 2026: where the decode overhead is not
 
-The table above puts about 0.4 ms per batch-1 decode step outside GPU
-execution. A profile of one Q8_0 step at context 128 (release build,
+The table above puts about 0.4 ms per batch-1 decode step at context
+128 outside GPU execution, the host's part of the ~0.5 ms overhead (the
+rest is gaps between kernels inside the command buffer). A profile of one Q8_0 step at context 128 (release build,
 host clock around each phase) found encoding the 274 dispatches takes
 ~105 us, committing ~4 us, and the wait ~270 us longer than the GPU's own
 execution time. A natural fix is to commit one command buffer per layer,
