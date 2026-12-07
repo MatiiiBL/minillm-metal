@@ -1,5 +1,7 @@
 # minillm-metal
 
+[![tests](https://github.com/MatiiiBL/minillm-metal/actions/workflows/tests.yml/badge.svg)](https://github.com/MatiiiBL/minillm-metal/actions/workflows/tests.yml)
+
 **Hand-written Metal kernels for a 135M-parameter LLM on an Apple M4, measured against the chip's own roofline: 3.5x the CPU engine in 512-token prefill, while batch-1 decode, streaming the same weights from the same memory, ties in BF16, loses in Q8_0 and wins a little in F32 (1.16x).**
 
 <picture>
