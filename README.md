@@ -1,6 +1,6 @@
 # minillm-metal
 
-**Hand-written Metal kernels for a 135M-parameter LLM on an Apple M4, measured against the chip's own roofline: 3.5x the CPU engine in prefill, while batch-1 decode, bound by the same memory bandwidth, ties or loses.**
+**Hand-written Metal kernels for a 135M-parameter LLM on an Apple M4, measured against the chip's own roofline: 3.5x the CPU engine in 512-token prefill, while batch-1 decode, streaming the same weights from the same memory, ties in BF16, loses in Q8_0 and wins a little in F32 (1.16x).**
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/roofline-dark.png">
@@ -21,7 +21,8 @@ SIMD-group MMA ceiling (on GPU execution time).** It is 3.5-3.9x in all
 three weight formats. Single-sequence decode is another story: a tie in
 BF16 (254 against 252 tok/s) and a loss in Q8_0 (383 against 428, 0.89x).
 Both engines stream the same weights from the same unified memory, whose
-measured ceiling is 114 GB/s for the GPU and 116 GB/s for the CPU, and the
+measured ceiling is 114 GB/s for the GPU and 116 GB/s for the CPU (73 GB/s
+on 4 threads, where minillm runs all of decode but the LM head), and the
 GPU's faster kernels lose their lead to about 0.5 ms per token of
 command-buffer and host round-trip overhead (0.48 ms in Q8_0, more than a
 third of its 1.3 ms bandwidth floor). With 32 sequences decoded together
@@ -31,15 +32,18 @@ the CPU engine gets running 32 copies in turn.
 Every number in this README comes from the release build of commit
 `bcf06ad` on an Apple M4 MacBook Air (Mac16,12, 10-core GPU, 4P + 6E CPU,
 16 GB, macOS 27.0.1), each benchmark run three times from a quiet machine
-at thermal state nominal, except two kinds. The heat figures under
-"Measured cool" come from the earlier harness at commit `ced6f62`, in
-single runs, some on a deliberately warm machine (`results/heat/`,
+at thermal state nominal, except three kinds. The December performance
+pass compares an experimental build against `48b3cd6` (the same
+benchmarked code as `bcf06ad`), without the quiet gate; its output is not
+committed. The heat figures under "Measured cool" come from the earlier
+harness at commit `ced6f62`, in single runs or medians of three, some on a
+deliberately warm machine (`results/heat/`,
 `results/superseded/20261124T035113Z`). The 16-token Q8_0 spread comes
 from three hand-run `bcf06ad` processes (`results/short-prefill/`). The
 merged output is in `results/*.jsonl` (the per-run raw files are not
 committed), tabulated by `tools/results_summary.py` and
-`tools/roofline.py`; the machine, both commits, the thermal state of every
-run and what the contention watcher saw are in those files' `META` lines.
+`tools/roofline.py`; the machine, both commits (this repo's and
+minillm's), the thermal state of every run and what the contention watcher saw are in those files' `META` lines.
 
 ## Results
 
@@ -72,7 +76,9 @@ bandwidth. Decode on wall clock, which includes the host round trip; in
 parentheses, on GPU execution time.
 \* minillm has no batched API: the CPU figure is 32 `minillm::Model`s
 stepped round-robin, each reading the weights for itself. A batched CPU
-engine would gain from batching too.
+engine would gain from batching too. One of this row's three runs ended at
+thermal state fair; its 2,769 tok/s lies between the other two (2,738 and
+2,780).
 
 Measured ceilings: DRAM read 114.4 GB/s (GPU) and 115.9 GB/s (CPU, 10
 threads; 73.4 with 4); fp32 SIMD-group MMA 3.64 TFLOP/s; fp32 FMA 3.54
@@ -82,7 +88,8 @@ In short ([docs/roofline.md](docs/roofline.md) has the details):
 
 - **Decode is memory-bound.** The large matvecs stream at 82-94% of the
   DRAM roof (BF16). The small ones fall short by a fixed 2-3 µs per
-  dispatch, and a decode step dispatches 274 kernels.
+  dispatch (fitted; 0.74 µs of it is the measured empty-dispatch gap),
+  and a decode step dispatches 274 kernels.
 - **Prefill is compute-bound.** The MMA matmuls and the MMA flash attention
   reach 49-58% of the MMA roof at 512 tokens (BF16). The rest is
   attributed, by elimination (not timed separately), to staging tiles
@@ -97,8 +104,9 @@ In short ([docs/roofline.md](docs/roofline.md) has the details):
 - **Measured cool.** On this fanless Air a few minutes of sustained load
   slow the CPU engine by up to ~50% (F32 prefill at 128 tokens: 1,109
   tok/s after BF16 and Q8_0, 2,258 alone) while the GPU loses 0-3% in
-  prefill and batch-1 decode (12-14% in Q8_0 decode at batch 32). An earlier
-  harness measured Q8_0 and F32 on a hot CPU and overstated their ratios
+  prefill of 128 tokens or more and in batch-1 decode (12-14% in Q8_0
+  decode at batch 32; the GPU's bimodal 16- and 64-token passes move too
+  much between processes to tell). An earlier harness measured Q8_0 and F32 on a hot CPU and overstated their ratios
   (6.2x for F32 prefill; Q8_0 decode a GPU "win"); every format now runs
   in its own process from thermal state nominal
   ([docs/benchmarks.md](docs/benchmarks.md), "Heat"; `results/heat/`).
@@ -107,13 +115,14 @@ In short ([docs/roofline.md](docs/roofline.md) has the details):
 
 ### Performance pass, December 2026: where the decode overhead is not
 
-The table above puts about 0.5 ms per batch-1 decode step outside GPU
-execution. A profile of one Q8_0 step at context 128 (release build,
+The table above puts about 0.4 ms per batch-1 decode step at context
+128 outside GPU execution, the host's part of the ~0.5 ms overhead (the
+rest is gaps between kernels inside the command buffer). A profile of one Q8_0 step at context 128 (release build,
 host clock around each phase) found encoding the 274 dispatches takes
 ~105 us, committing ~4 us, and the wait ~270 us longer than the GPU's own
 execution time. A natural fix is to commit one command buffer per layer,
 so the GPU starts on layer 0 while the host encodes the rest. It was
-implemented (`ae30211`), passed the full ASan + Metal-validation suite,
+implemented (`15b320a`), passed the full ASan + Metal-validation suite,
 and was then measured against `48b3cd6`, both binaries interleaved, GPU
 only, 3 runs x 5 samples each, median of runs:
 
@@ -129,8 +138,8 @@ only, 3 runs x 5 samples each, median of runs:
 | prefill 128, BF16 | 7,165 | 7,136 | -0.4% |
 | prefill 512, BF16 | 8,471 | 8,416 | -0.7% |
 
-Within noise for decode and slightly worse for prefill, so it was
-reverted (`3f35775`). An earlier, larger saving (150-500 us per step) was
+Within noise for decode and, if anything, slightly worse for prefill, so it was
+reverted (`bc5f43c`). An earlier, larger saving (150-500 us per step) was
 measured at load average 8-10 and is a contention effect, not a property
 of the code. What is left of the overhead is the wait itself (command
 buffer completion and wake-up), which encoding order cannot hide. These
@@ -167,8 +176,8 @@ average 1.8-2.2), so they are A/B comparisons, not headline numbers.
   [docs/testing.md](docs/testing.md)
 - **Benchmarks** (release build only):
   - `mm_ceilings`: the ceilings;
-  - `mm_bench_kernels`: every kernel the forward pass dispatches, at its
-    shapes, with cold data;
+  - `mm_bench_kernels`: every kernel the forward pass dispatches except
+    `gather_rows` (a row copy), at its shapes, with cold data;
   - `mm_bench_model`: the whole model, CPU engine against GPU.
 
   `tools/run_benchmarks.sh` runs them three times each on a machine it has
@@ -251,7 +260,8 @@ src/model/    GpuModel: the forward pass
 tests/        doctest: every kernel vs ref:: and torch, the model vs torch and the CPU engine
 bench/        mm_ceilings, mm_bench_kernels, mm_bench_model, mm_thermal_state
 tools/        run_benchmarks.sh, merge_runs.py, quiet_gate.sh, watch_contention.sh,
-              results_summary.py, roofline.py (+ their tests)
+              results_summary.py, roofline.py (+ test_run_benchmarks.sh,
+              test_merge_runs.py, test_roofline.py)
 results/      the merged benchmark output the numbers come from; superseded/ earlier runs;
               heat/ and short-prefill/ the runs behind two measurement caveats
 docs/         kernels, testing, benchmarks, roofline
@@ -259,7 +269,10 @@ docs/         kernels, testing, benchmarks, roofline
 
 ## minillm
 
-minillm is not vendored. CMake builds it out of tree from `MINILLM_DIR`
+minillm is public at
+[MatiiiBL/LLM-inference-engine](https://github.com/MatiiiBL/LLM-inference-engine);
+everything in `results/` was measured with its commit `bb17595`. It is not
+vendored. CMake builds it out of tree from `MINILLM_DIR`
 into this build directory, with its own compile flags. This repo reuses,
 unchanged:
 
