@@ -26,6 +26,19 @@ git_quiet -C "$tmp/minillm" commit -m init
 mkdir -p "$tmp/repo/tools" "$tmp/repo/build/release/bench" "$tmp/bin"
 cp "$script" "$tmp/repo/tools/run_benchmarks.sh"
 for f in merge_runs.py quiet_gate.sh watch_contention.sh; do cp "$(dirname "$script")/$f" "$tmp/repo/tools/$f"; done
+# The watcher, made deterministic: with STUB_CONTENDERS=N it reports N
+# contended samples and waits for the benchmark, without sampling top (whose
+# timing on a loaded or virtual machine decides how many samples fit in a
+# run); without it, the real watcher runs. The real one is tested on its own
+# at the end.
+mv "$tmp/repo/tools/watch_contention.sh" "$tmp/repo/tools/watch_contention.real.sh"
+cat >"$tmp/repo/tools/watch_contention.sh" <<'STUB'
+#!/usr/bin/env bash
+if [[ -z "${STUB_CONTENDERS:-}" ]]; then exec bash "$(dirname "$0")/watch_contention.real.sh" "$@"; fi
+for ((i = 0; i < STUB_CONTENDERS; i++)); do echo "$(date +%s) stub_contender(99.0%)"; done
+while kill -0 "$1" 2>/dev/null; do sleep 0.1; done
+STUB
+chmod +x "$tmp/repo/tools/watch_contention.sh"
 printf 'MINILLM_DIR:PATH=%s\n' "$tmp/minillm" >"$tmp/repo/build/release/CMakeCache.txt"
 printf '#!/bin/sh\nsleep "${STUB_SLEEP:-0}"\necho "META {\\"machine\\":\\"stub\\"}"\necho "BENCH {\\"name\\":\\"k\\",\\"value\\":1,\\"min\\":1,\\"max\\":1}"\necho "stub: WARNING: from the stub" >&2\n' \
   >"$tmp/repo/build/release/bench/mm_bench_kernels"
@@ -78,9 +91,9 @@ grep -q '"program":"run_benchmarks".*"contended_samples":' "$latest/kernels.run1
 grep -q '"kept_contended":false,"quiet_gate":false,"gate_thermal":[a-z]*,"watch_limit":25,"max_attempts":5,"cooldown_s":0' \
   "$latest/kernels.run1.out" || { echo "FAIL: a run's META does not record the gate and watcher settings"; fails=$((fails + 1)); }
 sleep 1
-# Every other process counts as contention (limit -1) and the stub runs long
-# enough to be sampled: the run is repeated, then the script stops.
-run 1 "a run still contended after MAX_ATTEMPTS stops the script" RUNS=1 MAX_ATTEMPTS=2 WATCH_LIMIT=-1 STUB_SLEEP=9
+# The watcher reports 3 contended samples per attempt: the run is repeated,
+# then the script stops.
+run 1 "a run still contended after MAX_ATTEMPTS stops the script" RUNS=1 MAX_ATTEMPTS=2 STUB_CONTENDERS=3
 latest="$(ls -d "$tmp/repo/results/raw/"* | tail -1)"
 [[ -f "$latest/kernels.run1.contended1.out" ]] || { echo "FAIL: the contended attempt was not kept aside"; fails=$((fails + 1)); }
 grep -q "still contended after 2 attempts.*stopping" <<<"$LAST_OUT" || { echo "FAIL: no stop for a run still contended"; fails=$((fails + 1)); }
@@ -93,7 +106,7 @@ sleep 1
 run 1 "QUIET_GATE=1 with a THERMAL_STATE_CMD that prints no state: refuses" QUIET_GATE=1 THERMAL_STATE_CMD=/nonexistent/mm_thermal_state
 grep -q "does not print a thermal state" <<<"$LAST_OUT" || { echo "FAIL: a broken THERMAL_STATE_CMD is not reported"; fails=$((fails + 1)); }
 sleep 1
-run 0 "ALLOW_CONTENDED=1: a run still contended is kept, marked and merged" RUNS=1 MAX_ATTEMPTS=1 WATCH_LIMIT=-1 STUB_SLEEP=9 ALLOW_CONTENDED=1
+run 0 "ALLOW_CONTENDED=1: a run still contended is kept, marked and merged" RUNS=1 MAX_ATTEMPTS=1 STUB_CONTENDERS=3 ALLOW_CONTENDED=1
 latest="$(ls -d "$tmp/repo/results/raw/"* | tail -1)"
 grep -q "WARNING: kernels run 1 still contended after 1 attempts" <<<"$LAST_OUT" || { echo "FAIL: no warning for a kept contended run"; fails=$((fails + 1)); }
 grep -q '"kept_contended":true' "$latest/kernels.run1.out" || { echo "FAIL: the kept run is not marked"; fails=$((fails + 1)); }
@@ -131,6 +144,21 @@ printf 'MINILLM_DIR:PATH=%s\n' "$tmp/minillm" >"$tmp/repo/build/release/CMakeCac
 echo "z" >"$tmp/repo/new-file"
 run 1 "this repo has an untracked file: refuses"
 rm "$tmp/repo/new-file"
+
+# Two samples are not contention (the script's threshold is 3): kept as is.
+sleep 1
+run 0 "2 contended samples: the run is kept, not repeated" RUNS=1 MAX_ATTEMPTS=1 STUB_CONTENDERS=2
+latest="$(ls -d "$tmp/repo/results/raw/"* | tail -1)"
+grep -q '"attempt":1,"contended_samples":2,.*"kept_contended":false' "$latest/kernels.run1.out" ||
+  { echo "FAIL: a run with 2 contended samples was not kept as attempt 1"; fails=$((fails + 1)); }
+
+# The real watcher: with a limit of -1 every other process counts, so one top
+# sample while a process lives yields a line; it exits when that process does.
+sleep 6 & victim=$!
+lines="$(bash "$(dirname "$script")/watch_contention.sh" "$victim" -1 | wc -l)"
+wait "$victim"
+if [[ $lines -ge 1 ]]; then echo "ok:   watch_contention.sh reports other processes and exits with its PID"
+else echo "FAIL: watch_contention.sh at limit -1 reported nothing"; fails=$((fails + 1)); fi
 
 if [[ $fails -ne 0 ]]; then
   echo "$fails failure(s)"
