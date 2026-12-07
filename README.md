@@ -31,7 +31,10 @@ the CPU engine gets running 32 copies in turn.
 Every number in this README comes from the release build of commit
 `bcf06ad` on an Apple M4 MacBook Air (Mac16,12, 10-core GPU, 4P + 6E CPU,
 16 GB, macOS 27.0.1), each benchmark run three times from a quiet machine
-at thermal state nominal, except two kinds. The heat figures under
+at thermal state nominal, except three kinds. The December performance
+pass compares an experimental build with `48b3cd6` (the same benchmarked
+code as `bcf06ad`), without the quiet gate; its output is not committed.
+The heat figures under
 "Measured cool" come from the earlier harness at commit `ced6f62`, in
 single runs, some on a deliberately warm machine (`results/heat/`,
 `results/superseded/20261124T035113Z`). The 16-token Q8_0 spread comes
