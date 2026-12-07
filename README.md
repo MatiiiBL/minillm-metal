@@ -36,7 +36,7 @@ pass compares an experimental build with `48b3cd6` (the same benchmarked
 code as `bcf06ad`), without the quiet gate; its output is not committed.
 The heat figures under
 "Measured cool" come from the earlier harness at commit `ced6f62`, in
-single runs, some on a deliberately warm machine (`results/heat/`,
+single runs or medians of three, some on a deliberately warm machine (`results/heat/`,
 `results/superseded/20261124T035113Z`). The 16-token Q8_0 spread comes
 from three hand-run `bcf06ad` processes (`results/short-prefill/`). The
 merged output is in `results/*.jsonl` (the per-run raw files are not
@@ -102,7 +102,9 @@ In short ([docs/roofline.md](docs/roofline.md) has the details):
 - **Measured cool.** On this fanless Air a few minutes of sustained load
   slow the CPU engine by up to ~50% (F32 prefill at 128 tokens: 1,109
   tok/s after BF16 and Q8_0, 2,258 alone) while the GPU loses 0-3% in
-  prefill and batch-1 decode (12-14% in Q8_0 decode at batch 32). An earlier
+  prefill from 128 tokens on and in batch-1 decode (12-14% in Q8_0 decode
+  at batch 32; its bimodal 16- and 64-token passes move too much between
+  processes to tell). An earlier
   harness measured Q8_0 and F32 on a hot CPU and overstated their ratios
   (6.2x for F32 prefill; Q8_0 decode a GPU "win"); every format now runs
   in its own process from thermal state nominal
