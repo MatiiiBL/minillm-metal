@@ -348,11 +348,9 @@ class ResultsSummaryTest(unittest.TestCase):
         self.assertEqual(cells(section(text, "BF16"), "128", "1"),
                          ["128", "1", "-", "-", "250.0", "-", "-", "3.447", "68.9", "69%", "80%"])
 
-    @unittest.expectedFailure
     def test_a_prefill_row_without_a_cpu_row_shows_dashes(self):
-        # BUG (results_summary.py:265): the decode table handles a GPU row with no CPU row (the
-        # test above), the prefill table does not: on `mm_bench_model --no-cpu` output, c is None
-        # and fmt(c['value']) raises TypeError, so no summary is written at all.
+        # `mm_bench_model --no-cpu` output: this used to raise TypeError (fmt(c['value']) on None)
+        # and write no summary at all.
         self.model = [model_row("model.prefill.bf16.n128", "gpu", 4000.0, tokens=128, gpu_exec_ms=27.806367744)]
         p = self.run_summary()
         self.assertEqual(p.returncode, 0, p.stderr)

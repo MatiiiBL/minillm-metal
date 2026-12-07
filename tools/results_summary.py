@@ -262,8 +262,10 @@ def main():
                 ai = flops / model.prefill_bytes(dtype, n)
                 tf = flops / (g["gpu_exec_ms"] * 1e-3) / 1e12
                 roof, kind = (mma, "MMA") if mma <= ai * bw else (ai * bw, "DRAM")
-                lines.append(f"| {n} | {fmt(c['value'])} | {run_range(c, 0)} | {fmt(g['value'])} | {run_range(g, 0)} | "
-                             f"{ratio_text(c, g)}{warm(c, g)} | {g['gpu_exec_ms']:.2f} | {ai:.1f} | {tf:.2f} | "
+                cpu, cpu_runs = (fmt(c["value"]), run_range(c, 0)) if c else ("-", "-")  # --no-cpu output
+                ratio = ratio_text(c, g) if c else "-"
+                lines.append(f"| {n} | {cpu} | {cpu_runs} | {fmt(g['value'])} | {run_range(g, 0)} | "
+                             f"{ratio}{warm(c, g)} | {g['gpu_exec_ms']:.2f} | {ai:.1f} | {tf:.2f} | "
                              f"{100 * tf * 1e3 / roof:.0f}% of {kind} |")
             lines.append("")
         dec = [r["name"] for r in m_rows if r["engine"] == "gpu" and r["name"].startswith(f"model.decode.{dtype}.")]
