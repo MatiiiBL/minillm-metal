@@ -75,7 +75,9 @@ bandwidth. Decode on wall clock, which includes the host round trip; in
 parentheses, on GPU execution time.
 \* minillm has no batched API: the CPU figure is 32 `minillm::Model`s
 stepped round-robin, each reading the weights for itself. A batched CPU
-engine would gain from batching too.
+engine would gain from batching too. One of this row's three runs ended at
+thermal state fair; its 2,769 tok/s lies between the other two (2,738 and
+2,780).
 
 Measured ceilings: DRAM read 114.4 GB/s (GPU) and 115.9 GB/s (CPU, 10
 threads; 73.4 with 4); fp32 SIMD-group MMA 3.64 TFLOP/s; fp32 FMA 3.54
