@@ -375,12 +375,9 @@ class ResultsSummaryTest(unittest.TestCase):
         self.assertEqual(cells(bf16, "128", "4")[6], "1.25x ?")
         self.assertEqual(cells(bf16, "128", "8")[6], "1.25x")
 
-    @unittest.expectedFailure
     def test_a_warm_decode_row_without_a_cpu_row_still_gets_its_dagger(self):
-        # BUG (results_summary.py:288): the docstring promises "a dagger on every row that some run
-        # measured at a thermal state other than nominal", but the decode table appends warm(c, g)
-        # only to the ratio, and with no CPU row the ratio cell is a bare "-": a GPU row measured
-        # "fair" is printed exactly like a nominal one.
+        # The docstring promises "a dagger on every row that some run measured at a thermal state
+        # other than nominal"; with no CPU row the dagger used to be dropped with the ratio.
         self.model = decode("bf16", 128, 1, None, 250.0, 3.447, g={"run_thermal": ["nominal", "fair", "nominal"]})
         text, _ = self.summary()
         self.assertIn("†", " ".join(cells(section(text, "BF16"), "128", "1")))

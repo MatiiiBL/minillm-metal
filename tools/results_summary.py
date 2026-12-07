@@ -287,7 +287,7 @@ def main():
                 gbps = step_bytes / step_s / 1e9
                 exec_share = step_bytes / (g["gpu_exec_ms_per_step"] * 1e-3) / 1e9 / bw
                 cpu = fmt(c["value"]) if c else "-"
-                ratio = ratio_text(c, g) + warm(c, g) if c else "-"
+                ratio = (ratio_text(c, g) if c else "-") + warm(c, g)
                 lines.append(f"| {ctx} | {b} | {cpu} | {run_range(c, 0) if c else '-'} | {fmt(g['value'])} | {run_range(g, 0)} | "
                              f"{ratio} | {g['gpu_exec_ms_per_step']:.3f} | {gbps:.1f} | {100 * gbps / bw:.0f}% | "
                              f"{100 * exec_share:.0f}% |")
