@@ -1,6 +1,6 @@
 # minillm-metal
 
-**Hand-written Metal kernels for a 135M-parameter LLM on an Apple M4, measured against the chip's own roofline: 3.5x the CPU engine in 512-token prefill, while batch-1 decode, bound by the same memory bandwidth, ties or loses.**
+**Hand-written Metal kernels for a 135M-parameter LLM on an Apple M4, measured against the chip's own roofline: 3.5x the CPU engine in 512-token prefill, while batch-1 decode, bound by the same memory bandwidth, ties in BF16, loses in Q8_0 and wins a little in F32 (1.16x).**
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/roofline-dark.png">
