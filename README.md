@@ -137,7 +137,7 @@ only, 3 runs x 5 samples each, median of runs:
 | prefill 128, BF16 | 7,165 | 7,136 | -0.4% |
 | prefill 512, BF16 | 8,471 | 8,416 | -0.7% |
 
-Within noise for decode and slightly worse for prefill, so it was
+Within noise for decode and, if anything, slightly worse for prefill, so it was
 reverted (`bc5f43c`). An earlier, larger saving (150-500 us per step) was
 measured at load average 8-10 and is a contention effect, not a property
 of the code. What is left of the overhead is the wait itself (command
