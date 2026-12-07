@@ -87,7 +87,8 @@ In short ([docs/roofline.md](docs/roofline.md) has the details):
 
 - **Decode is memory-bound.** The large matvecs stream at 82-94% of the
   DRAM roof (BF16). The small ones fall short by a fixed 2-3 µs per
-  dispatch, and a decode step dispatches 274 kernels.
+  dispatch (fitted; 0.74 µs of it is the measured empty-dispatch gap),
+  and a decode step dispatches 274 kernels.
 - **Prefill is compute-bound.** The MMA matmuls and the MMA flash attention
   reach 49-58% of the MMA roof at 512 tokens (BF16). The rest is
   attributed, by elimination (not timed separately), to staging tiles
