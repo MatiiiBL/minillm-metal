@@ -113,7 +113,7 @@ host clock around each phase) found encoding the 274 dispatches takes
 ~105 us, committing ~4 us, and the wait ~270 us longer than the GPU's own
 execution time. A natural fix is to commit one command buffer per layer,
 so the GPU starts on layer 0 while the host encodes the rest. It was
-implemented (`ae30211`), passed the full ASan + Metal-validation suite,
+implemented (`15b320a`), passed the full ASan + Metal-validation suite,
 and was then measured against `48b3cd6`, both binaries interleaved, GPU
 only, 3 runs x 5 samples each, median of runs:
 
@@ -130,7 +130,7 @@ only, 3 runs x 5 samples each, median of runs:
 | prefill 512, BF16 | 8,471 | 8,416 | -0.7% |
 
 Within noise for decode and slightly worse for prefill, so it was
-reverted (`3f35775`). An earlier, larger saving (150-500 us per step) was
+reverted (`bc5f43c`). An earlier, larger saving (150-500 us per step) was
 measured at load average 8-10 and is a contention effect, not a property
 of the code. What is left of the overhead is the wait itself (command
 buffer completion and wake-up), which encoding order cannot hide. These
