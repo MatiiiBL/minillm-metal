@@ -1,5 +1,7 @@
 # minillm-metal
 
+[![tests](https://github.com/MatiiiBL/minillm-metal/actions/workflows/tests.yml/badge.svg)](https://github.com/MatiiiBL/minillm-metal/actions/workflows/tests.yml)
+
 **Hand-written Metal kernels for a 135M-parameter LLM on an Apple M4, measured against the chip's own roofline: 3.5x the CPU engine in 512-token prefill, while batch-1 decode, streaming the same weights from the same memory, ties in BF16, loses in Q8_0 and wins a little in F32 (1.16x).**
 
 <picture>
@@ -261,7 +263,7 @@ tests/        doctest: every kernel vs ref:: and torch, the model vs torch and t
 bench/        mm_ceilings, mm_bench_kernels, mm_bench_model, mm_thermal_state
 tools/        run_benchmarks.sh, merge_runs.py, quiet_gate.sh, watch_contention.sh,
               results_summary.py, roofline.py (+ test_run_benchmarks.sh,
-              test_merge_runs.py, test_roofline.py)
+              test_merge_runs.py, test_roofline.py, test_results_summary.py)
 results/      the merged benchmark output the numbers come from; superseded/ earlier runs;
               heat/ and short-prefill/ the runs behind two measurement caveats
 docs/         kernels, testing, benchmarks, roofline

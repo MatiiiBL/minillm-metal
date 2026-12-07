@@ -287,9 +287,13 @@ share of the roof, every run's share and the spread of the run medians, and
 marks with ‡ a row whose runs disagree by more than 1.15x: placement between
 processes, above, not a property of the kernel. It warns about dirty or unknown trees and
 throttled runs. `tools/test_roofline.py` tests these rules on synthetic
-results, `tools/test_merge_runs.py` the merge rules, and
+results, `tools/test_merge_runs.py` the merge rules,
+`tools/test_results_summary.py` the summary tables (and that the committed
+results reproduce `results/summary.md`), and
 `tools/test_run_benchmarks.sh` the run script's runs and provenance
-checks, with stub binaries; neither builds or times anything.
+checks, with stub binaries; none builds or times anything. CI runs all four
+on every push to main and every pull request; the kernel and model tests
+need the GPU and run locally.
 
 ### `mm_bench_model` — the whole model, CPU against GPU
 

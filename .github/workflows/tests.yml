@@ -1,0 +1,36 @@
+# The tests that need neither a GPU nor a model: the benchmark tooling
+# (tools/test_*.py, tools/test_run_benchmarks.sh). The kernel and model tests
+# need Metal on an M-series GPU, minillm's oracle data and the checkpoint, so
+# they run locally (docs/testing.md), not here.
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tools:
+    # macOS: the scripts use BSD mktemp and macOS top.
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: .github/workflows/tests.yml
+      - name: Install matplotlib (roofline.py plots)
+        run: python -m pip install matplotlib
+      - name: Python tool tests
+        run: python -m unittest discover -s tools -p 'test_*.py' -v
+      - name: run_benchmarks.sh tests
+        run: bash tools/test_run_benchmarks.sh
